@@ -92,11 +92,11 @@ interface Fixture {
 }
 const fixtures: Fixture[] = []
 
-function setup(options: { cwd?: string; recorder?: SessionRecorder; messages?: DeepMessage[]; permissionMode?: PermissionMode } = {}): Fixture {
+function setup(options: { cwd?: string; recorder?: SessionRecorder; messages?: DeepMessage[]; permissionMode?: PermissionMode; showThinking?: boolean } = {}): Fixture {
   const cwd = options.cwd ?? mkdtempSync(join(root, 'workspace-'))
   const config: DCodeConfig = {
     provider: 'custom', baseURL: 'https://unused.invalid', model: 'desktop-test',
-    theme: 'dark', showThinking: true, reasoningEffort: 'high', alwaysAllow: [],
+    theme: 'dark', showThinking: options.showThinking ?? true, reasoningEffort: 'high', alwaysAllow: [],
     totalCostUsd: 0, onboardingComplete: true, hooksEnabled: false,
     soundEnabled: false, soundVolume: 0,
   }
@@ -189,6 +189,56 @@ afterEach(async () => {
 })
 
 describe('IDE v5 桌面通路（真实 Agent）', () => {
+  it('仅在规划轮次收紧工具范围，强行返回写入调用也不修改文件，结束后恢复原权限', async () => {
+    const f = setup({ permissionMode: 'default' })
+    const ready = await f.wait('ready')
+    expect(ready.capabilities).toMatchObject({ planOnly: true, contextUsage: true })
+    expect(ready.contextUsage?.window).toBeGreaterThan(0)
+    const path = join(f.cwd, 'note.txt')
+    writeFileSync(path, 'before')
+    queueTool(f.client, 'plan-write', 'write_file', { path: 'note.txt', content: 'changed' })
+    f.send({ type: 'prompt', requestId: 'plan', text: '只制定方案', planOnly: true })
+    expect(await f.wait('turn_done', 'plan')).toMatchObject({ reason: 'final', costKnown: false })
+    expect(f.client.calls[0].tools.map(tool => tool.function.name)).toContain('read_file')
+    expect(f.client.calls[0].tools.map(tool => tool.function.name)).not.toContain('write_file')
+    expect(f.all('permission_request', 'plan')).toHaveLength(0)
+    expect(f.all('tool_end', 'plan')[0]?.isError).toBe(true)
+    expect(readFileSync(path, 'utf8')).toBe('before')
+    expect(f.agent.permissionMode).toBe('default')
+    expect(f.all('status').at(-1)?.permissionMode).toBe('default')
+    expect(f.all('status').at(-1)?.contextUsage?.used).toBeGreaterThan(0)
+    f.client.replies.push({ role: 'assistant', content: '完成' })
+    f.send({ type: 'prompt', requestId: 'after-plan', text: '检查工具' })
+    await f.wait('turn_done', 'after-plan')
+    expect(f.client.calls.at(-1)?.tools.map(tool => tool.function.name)).toContain('write_file')
+    expect(f.applyConfig).not.toHaveBeenCalled()
+  })
+
+  it('取消只读规划后恢复权限，非法标记不允许降级为普通请求', async () => {
+    const f = setup({ permissionMode: 'default' })
+    f.input.write(JSON.stringify({ type: 'prompt', text: '拒绝执行', requestId: 'wrong', planOnly: 'true' }) + '\n')
+    await f.wait('turn_error', 'wrong')
+    expect(f.client.calls).toHaveLength(0)
+    f.client.hold = true
+    f.send({ type: 'prompt', requestId: 'hold-plan', text: '规划', planOnly: true })
+    await f.wait('turn_started', 'hold-plan')
+    expect(f.agent.permissionMode).toBe('plan')
+    f.send({ type: 'cancel', requestId: 'hold-plan' })
+    expect(await f.wait('turn_done', 'hold-plan')).toMatchObject({ reason: 'aborted' })
+    expect(f.agent.permissionMode).toBe('default')
+  })
+
+  it('隐藏推理时，增量、完成帧与历史都不带推理和 Responses 私有输出', async () => {
+    const f = setup({ showThinking: false })
+    f.client.replies.push({ role: 'assistant', content: '公开回答', reasoning: 'PRIVATE_THINKING', responseOutput: privateOutput })
+    f.send({ type: 'prompt', requestId: 'hidden', text: '检查' })
+    await f.wait('turn_done', 'hidden')
+    await history(f)
+    expect(f.all('reasoning')).toHaveLength(0)
+    expect(JSON.stringify(f.frames)).not.toMatch(/PRIVATE_THINKING|PRIVATE_ENCRYPTED_OUTPUT/)
+    expect(JSON.stringify(f.frames)).toContain('公开回答')
+  })
+
   it('ready 协商能力；旧历史补齐稳定 id，历史投影不泄露 system/responseOutput', async () => {
     const f = setup({ messages: [
       { role: 'system', content: 'PRIVATE_SYSTEM_PROMPT' },
@@ -239,7 +289,7 @@ describe('IDE v5 桌面通路（真实 Agent）', () => {
 
   it('推理强度合法值持久化并进入真实 LLM 参数，非法值不改配置', async () => {
     const f = setup()
-    for (const effort of ['low', 'medium', 'high', 'max'] as const) {
+    for (const effort of ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const) {
       f.send({ type: 'set_reasoning_effort', effort })
       expect(f.all('status').at(-1)?.reasoningEffort).toBe(effort)
       expect(f.applyConfig).toHaveBeenLastCalledWith({ reasoningEffort: effort })

@@ -53,4 +53,22 @@ describe('桌面对话状态', () => {
     expect(state.turns[0].text).toHaveLength(256 * 1024)
     expect(reduceEvents(state, [{ type: 'connection', snapshot: { ...EMPTY_SNAPSHOT, cwd: '/other' } }]).turns).toEqual([])
   })
+
+  it('连续编辑同一文件不重复计数，保留失败次数，步数上限和未知价不误报成功免费', () => {
+    const requestId = 'r'
+    const state = reduceEvents(INITIAL_CHAT_STATE, [
+      { type: 'turn_started', requestId, text: '编辑' },
+      ...['a', 'b'].flatMap(toolCallId => [
+        { type: 'stream' as const, message: { type: 'tool_start' as const, requestId, name: 'write_file', toolCallId, summary: '编辑' } },
+        { type: 'stream' as const, message: { type: 'tool_end' as const, requestId, name: 'write_file', toolCallId, isError: false,
+          changedFiles: [{ path: 'app.ts', operation: 'edit' as const, added: 8, removed: 4, checkpointId: toolCallId }] } },
+      ]),
+      { type: 'stream', message: { type: 'tool_start', requestId, name: 'test', toolCallId: 'test', summary: '验证' } },
+      { type: 'stream', message: { type: 'tool_end', requestId, name: 'test', toolCallId: 'test', isError: true } },
+      { type: 'stream', message: { type: 'turn_done', requestId, reason: 'max_iterations', costUsd: 0, costKnown: false, usage: { totalTokens: 82 } } },
+    ])
+    expect(state.turns[0]).toMatchObject({ toolCount: 3, toolErrors: 1, status: 'limit', usage: { totalTokens: 82 } })
+    expect(state.turns[0].files).toEqual([{ path: 'app.ts', checkpointId: 'b', edits: 2 }])
+    expect(state.turns[0].costUsd).toBeUndefined()
+  })
 })

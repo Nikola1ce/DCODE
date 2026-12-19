@@ -6,6 +6,7 @@ import type { DocumentPreview } from './DocumentView.js'
 import { DocumentView, filePreview, type AddReference } from './DocumentView.js'
 import { unwrap, useAction, useResource } from './serviceHooks.js'
 import { Icon } from './Icon.js'
+import { ContextMenu } from './ContextMenu.js'
 
 export interface PanelProps { revision: number; open(document: DocumentPreview): void }
 
@@ -69,28 +70,63 @@ export function SessionsPanel({ revision, locked, sessionId, select }: {
   const listing = query === filter.trim() && sessions.resolvedKey === listingKey ? sessions.value : undefined
   const action = useAction(sessions.refresh)
   const disabled = locked || action.busy
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  const target = listing?.sessions.find(session => session.id === menu?.id)
+  const search = useRef<HTMLInputElement>(null)
+  useEffect(() => { setMenu(null); setRenaming(null) }, [sessionId, archived, query])
+  useEffect(() => { if (disabled) setMenu(null) }, [disabled])
   function rename(session: DesktopSession) { setRenaming(session.id); setTitle(session.title) }
   return <>
-    <div className="panel-heading"><h2>项目会话</h2><button className="icon-button" title="新建会话 Ctrl+N" aria-label="新建会话" disabled={disabled} onClick={() => void action.run(() => select(null))}><Icon name="plus" size={17} /></button></div>
-    <div className="panel-controls"><input aria-label="搜索会话" maxLength={200} placeholder="搜索标题或对话正文…" value={filter} onChange={(event) => setFilter(event.target.value)} />
-      <label className="checkbox"><input type="checkbox" checked={archived} onChange={(event) => setArchived(event.target.checked)} />显示已归档</label></div>
+    <div className="panel-heading"><h2>{archived ? '已归档' : '会话'}</h2>
+      <button className="icon-button" title={archived ? '返回会话' : '查看已归档会话'} aria-label="已归档会话" aria-pressed={archived} onClick={() => setArchived(!archived)}><Icon name="archive" size={16} /></button>
+      <button className="icon-button" title="新建会话 Ctrl+N" aria-label="新建会话" disabled={disabled} onClick={() => void action.run(async () => { await select(null); setArchived(false); setFilter('') })}><Icon name="edit" size={17} /></button>
+    </div>
+    <div className="panel-controls"><div className="session-search"><Icon name="search" size={15} />
+      <input ref={search} aria-label="搜索会话" maxLength={200} placeholder="搜索标题和对话内容" value={filter} onChange={event => setFilter(event.target.value)}
+        onKeyDown={event => { if (event.key === 'Escape' && filter) { event.preventDefault(); setFilter('') } }} />
+      {filter && <button className="icon-button" aria-label="清除搜索" onClick={() => { setFilter(''); search.current?.focus() }}><Icon name="close" size={14} /></button>}
+    </div></div>
     {(sessions.error || action.error) && <p className="inline-error" role="alert">{sessions.error || action.error}</p>}
-    <div className="panel-scroll">
-      {listing?.sessions.map((session) => <article className={`session-item ${session.id === sessionId ? 'selected' : ''}`} key={session.id}>
-        {renaming === session.id ? <form onSubmit={(event) => {
+    <div className="panel-scroll session-list">
+      {listing?.sessions.map((session, index) => {
+        const date = new Date(session.updatedAt)
+        const time = date.toDateString() === new Date().toDateString()
+          ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+          : date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
+        return <article className={`session-item ${session.id === sessionId ? 'selected' : ''}`} key={session.id}>
+        {!query && (!!session.pinned && !index || !session.pinned && listing.sessions[index - 1]?.pinned) &&
+          <div className="session-group">{session.pinned ? '已置顶' : '最近'}</div>}
+        {renaming === session.id ? <form onSubmit={event => {
           event.preventDefault()
-          void action.run(async () => { await unwrap(window.dcode.updateSession(session.id, { title })); setRenaming(null) })
-        }}><input autoFocus aria-label="会话名称" maxLength={200} value={title} onChange={(event) => setTitle(event.target.value)} />
+          void action.run(async () => { await unwrap(window.dcode.updateSession(session.id, { title: title.trim() })); setRenaming(null) })
+        }}><input autoFocus aria-label="会话名称" maxLength={200} value={title} onFocus={event => event.target.select()} onChange={event => setTitle(event.target.value)}
+          onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setRenaming(null) } }} />
           <div className="row-actions"><button disabled={disabled || !title.trim()} type="submit">保存</button><button type="button" onClick={() => setRenaming(null)}>取消</button></div></form>
-          : <button className="session-title" disabled={disabled} onClick={() => void action.run(() => select(session.id, session.match?.id, query))}>{session.pinned && <span>⌖ </span>}{session.title}{session.match && <small className="search-excerpt">{session.match.snippet}</small>}</button>}
-        <div className="session-meta"><span>{new Date(session.updatedAt).toLocaleDateString()} · {session.messageCount} 条</span><span>{session.id === sessionId ? '当前' : ''}</span></div>
-        <div className="session-actions"><button disabled={disabled} onClick={() => rename(session)}>重命名</button>
-          <button disabled={disabled} onClick={() => void action.run(() => unwrap(window.dcode.updateSession(session.id, { pinned: !session.pinned })))}>{session.pinned ? '取消置顶' : '置顶'}</button>
-          <button disabled={disabled} onClick={() => void action.run(() => unwrap(window.dcode.updateSession(session.id, { archived: !archived })))}>{archived ? '恢复' : '归档'}</button>
-          <button disabled={disabled || session.id === sessionId} onClick={() => void action.run(() => unwrap(window.dcode.deleteSession(session.id)))}>删除</button></div>
-      </article>)}
+          : <div className="session-row" onContextMenu={event => {
+            event.preventDefault()
+            if (!disabled) setMenu({ id: session.id, x: event.clientX, y: event.clientY })
+          }}>
+            <button className="session-title" disabled={disabled} aria-current={session.id === sessionId ? 'page' : undefined}
+              title={session.title + '\n' + date.toLocaleString('zh-CN') + ' · ' + session.messageCount + ' 条消息'}
+              onClick={() => void action.run(() => select(session.id, session.match?.id, query))}>
+              {session.pinned && <Icon name="pin" size={13} />}<span className="truncate">{session.title}</span><time>{time}</time>
+              {session.match && <small className="search-excerpt">{session.match.snippet}</small>}
+            </button>
+            <button className="session-menu icon-button" aria-label={'会话操作 ' + session.title} aria-haspopup="menu" aria-expanded={menu?.id === session.id}
+              disabled={disabled} onClick={event => {
+                const rect = event.currentTarget.getBoundingClientRect()
+                setMenu({ id: session.id, x: rect.left, y: rect.bottom + 2 })
+              }}><Icon name="more" size={16} /></button>
+          </div>}
+      </article>})}
+      {menu && target && !disabled && <ContextMenu label="会话操作" menu={{ ...menu, items: [
+        { label: '重命名', run: () => rename(target) },
+        { label: target.pinned ? '取消置顶' : '置顶', run: () => void action.run(() => unwrap(window.dcode.updateSession(target.id, { pinned: !target.pinned }))) },
+        { label: archived ? '恢复会话' : '归档', run: () => void action.run(() => unwrap(window.dcode.updateSession(target.id, { archived: !archived }))) },
+        { label: '删除会话…', disabled: target.id === sessionId, danger: true, run: () => void action.run(() => unwrap(window.dcode.deleteSession(target.id))) },
+      ] }} close={() => setMenu(null)} />}
       {!listing && !sessions.error && <p className="empty-panel">正在读取会话…</p>}
-      {listing?.sessions.length === 0 && !query && <p className="empty-panel">{archived ? '还没有归档会话' : '点击 + 开始新会话'}</p>}
+      {listing?.sessions.length === 0 && !query && <p className="empty-panel">{archived ? '还没有归档会话' : '按 Ctrl+N 开始新会话'}</p>}
       {listing?.sessions.length === 0 && query && <p className="empty-panel">没有匹配的会话<button className="text-button" onClick={() => setFilter('')}>清除搜索</button></p>}
       {!!sessions.value?.skipped && <p className="inline-notice">已跳过 {sessions.value.skipped} 个无法读取的记录。</p>}
       {sessions.value?.truncated && <p className="inline-notice">已达到 2000 个会话的扫描上限。</p>}
@@ -121,11 +157,11 @@ export function ReviewEditor({ sessionId, checkpointId, locked, revision, addRef
     return result.review
   })
   const action = useAction(review.refresh)
-  const [confirmation, setConfirmation] = useState<number | 'file' | null>(null)
+  const [confirmation, setConfirmation] = useState<{ target: number | 'file'; revision: string } | null>(null)
   const current = review.value
   async function revert() {
     if (!current || confirmation === null) return
-    const result = await unwrap(window.dcode.revertReview(sessionId, checkpointId, current.revision, confirmation === 'file' ? null : confirmation))
+    const result = await unwrap(window.dcode.revertReview(sessionId, checkpointId, confirmation.revision, confirmation.target === 'file' ? null : confirmation.target))
     if (!result.ok) throw new Error(result.error)
     setConfirmation(null)
   }
@@ -133,7 +169,7 @@ export function ReviewEditor({ sessionId, checkpointId, locked, revision, addRef
     {(review.error || action.error) && <p className="inline-error" role="alert">{review.error || action.error}</p>}
     {current && <>
       <div className="review-toolbar"><span>+{current.diff.added ?? '—'} −{current.diff.removed ?? '—'}</span>
-        <button className="danger" disabled={locked || action.busy || review.loading || !current.canRevert} onClick={() => setConfirmation('file')}>回退此文件</button>
+        <button className="danger" disabled={locked || action.busy || review.loading || !current.canRevert} onClick={() => setConfirmation({ target: 'file', revision: current.revision })}>回退此文件</button>
         {current.undoCheckpointId && <button disabled={locked || action.busy} onClick={() => void action.run(async () => {
           const result = await unwrap(window.dcode.undoReview(sessionId, current.undoCheckpointId!))
           if (!result.ok) throw new Error(result.errors.join('\n'))
@@ -141,11 +177,14 @@ export function ReviewEditor({ sessionId, checkpointId, locked, revision, addRef
         <button disabled={action.busy} onClick={review.refresh}>刷新</button>
       </div>
       {current.blockedReason && <p className="inline-notice">{current.blockedReason}</p>}
-      {confirmation !== null && <div className="review-confirm" role="alert"><span>确认回退{confirmation === 'file' ? '此文件的全部变更' : '选中的变更块'}？</span>
-        <button className="danger" disabled={action.busy} onClick={() => void action.run(revert)}>确认回退</button><button onClick={() => setConfirmation(null)}>取消</button></div>}
+      {confirmation && <div className="review-confirm" role="alert">
+        <span>{confirmation.revision !== current.revision ? '文件已变化，请重新选择回退范围。'
+          : confirmation.target === 'file' ? '确认回退此文件的全部变更？' : '确认回退选中的变更块？'}</span>
+        <button className="danger" disabled={locked || review.loading || action.busy || !current.canRevert || confirmation.revision !== current.revision}
+          onClick={() => void action.run(revert)}>确认回退</button><button onClick={() => setConfirmation(null)}>取消</button></div>}
       <div className="hunk-actions">{current.diff.hunks.map((hunk, index) => <button key={index} disabled={locked || action.busy || review.loading || !current.canRevert}
-        onClick={() => setConfirmation(index)}>回退第 {hunk.newStart} 行附近变更</button>)}</div>
-      <DocumentView key={current.revision} addReference={addReference} document={{ title: current.checkpoint.path, text: current.diff.preview, diffPath: current.checkpoint.path, diff: true, truncated: current.diff.truncated }} />
+        onClick={() => setConfirmation({ target: index, revision: current.revision })}>回退第 {hunk.newStart || hunk.oldStart} 行附近变更</button>)}</div>
+      <DocumentView key={current.revision} addReference={addReference} document={{ title: current.checkpoint.path, text: current.diff.preview, hunks: current.diff.hunks, diffPath: current.checkpoint.path, diff: true, truncated: current.diff.truncated }} />
     </>}
   </div>
 }

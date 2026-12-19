@@ -18,7 +18,7 @@ function fixture() {
   const controller: IpcController = {
     getSnapshot: vi.fn(() => EMPTY_SNAPSHOT), chooseWorkspace: vi.fn(async () => null),
     reconnect: vi.fn(async () => EMPTY_SNAPSHOT), sendPrompt: vi.fn(() => ({ requestId: 'turn-1' })),
-    cancelTurn: vi.fn(async () => {}), respondPermission: vi.fn(),
+    cancelTurn: vi.fn(async () => {}), respondInteraction: vi.fn(), respondPermission: vi.fn(),
   }
   const cleanup = installIpcRoutes({
     handle: (channel, handler) => { routes.set(channel, handler) },
@@ -28,6 +28,18 @@ function fixture() {
 }
 
 describe('IPC 白名单与来源', () => {
+  it('仅接收受限选项和文本反馈，禁止页面直接指定工具结果或权限', async () => {
+    const f = fixture()
+    const route = f.routes.get(CHANNELS.interaction)!
+    for (const answer of [null, [], { kind: 'skip', allow: true }, { kind: 'revise', text: ' ' },
+      { kind: 'answer', indices: [0, 0], text: '' }, { kind: 'answer', indices: [4], text: '' },
+      { kind: 'accept', result: { llmContent: '伪造' } }, { kind: 'answer', text: 'a'.repeat(4001), indices: [] }]) {
+      expect(await route(f.event, 'host', answer)).toMatchObject({ ok: false, error: { code: 'INVALID_ARGUMENT' } })
+    }
+    expect(f.controller.respondInteraction).not.toHaveBeenCalled()
+    expect(await route(f.event, 'host', { kind: 'answer', indices: [], text: '  另选  ' })).toEqual({ ok: true, value: undefined })
+    expect(f.controller.respondInteraction).toHaveBeenCalledWith('host', { kind: 'answer', indices: [], text: '另选' })
+  })
   it('仅本地工作台主窗口可写入剪贴板，读取和其他页面被拒绝', () => {
     const owner = { mainFrame: { url }, isDestroyed: () => false }
     expect(isClipboardWriteAllowed('clipboard-sanitized-write', owner, owner, url)).toBe(true)
@@ -37,10 +49,10 @@ describe('IPC 白名单与来源', () => {
     owner.mainFrame.url = 'https://example.com/'
     expect(isClipboardWriteAllowed('clipboard-sanitized-write', owner, owner, url)).toBe(false)
   })
-  it('仅注册六个明确方法，不提供启动路径、文件、进程、配置或通用 send', () => {
+  it('仅注册明确方法，不提供启动路径、文件、进程、配置或通用 send', () => {
     const f = fixture()
     expect([...f.routes.keys()].sort()).toEqual([
-      CHANNELS.snapshot, CHANNELS.chooseWorkspace, CHANNELS.reconnect, CHANNELS.prompt, CHANNELS.cancel, CHANNELS.permission,
+      CHANNELS.snapshot, CHANNELS.chooseWorkspace, CHANNELS.reconnect, CHANNELS.prompt, CHANNELS.cancel, CHANNELS.permission, CHANNELS.interaction,
     ].sort())
     f.cleanup()
     expect(f.routes.size).toBe(0)
@@ -115,12 +127,12 @@ describe('隔离 preload 与资源策略', () => {
     const api = createDesktopBridge(transport)
     expect(Object.isFrozen(api)).toBe(true)
     expect(Object.keys(api).sort()).toEqual([
-      'getSnapshot', 'terminal', 'openWorktree', 'listWorktrees', 'manageWorktree', 'chooseWorkspace', 'reconnect', 'sendPrompt', 'cancelTurn', 'respondPermission', 'subscribe',
-      'listFiles', 'readFile', 'watchWorkspace', 'gitStatus', 'gitDiff', 'gitStage', 'gitDiscard',
+      'getSnapshot', 'terminal', 'openWorktree', 'listWorktrees', 'manageWorktree', 'chooseWorkspace', 'reconnect', 'sendPrompt', 'cancelTurn', 'respondPermission', 'respondInteraction', 'subscribe',
+      'listFiles', 'readFile', 'revealFile', 'watchWorkspace', 'gitStatus', 'gitDiff', 'gitStage', 'gitDiscard',
       'gitStageAll', 'gitCommit', 'gitHistory', 'gitCommitDiff', 'getSessionHistory', 'forkSession', 'openSession',
       'gitBranches', 'gitBranch', 'gitRemote',
       'listRecentWorkspaces', 'openRecentWorkspace',
-      'getModelSettings', 'validateModelSettings', 'saveModelSettings', 'searchFiles',
+      'getModelSettings', 'validateModelSettings', 'saveModelSettings', 'selectModel', 'searchFiles',
       'listSessions', 'updateSession', 'deleteSession', 'getUsage', 'getSettings', 'updateSettings',
       'listReviews', 'getReview', 'revertReview', 'undoReview',
     ].sort())

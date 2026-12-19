@@ -139,7 +139,8 @@ export class Agent {
 
   /** 与运行器共用发送视图和工具定义估算，避免状态栏与自动压缩各算一套。 */
   getContextTokens(): number {
-    return estimateRequestTokens(this.messages, toOpenAITools(this.getToolsForMode(this.permissionMode)))
+    return estimateRequestTokens(this.messages, toOpenAITools(this.getToolsForMode(this.permissionMode)),
+      this.getProviderId(), this.getModel())
   }
 
   /**

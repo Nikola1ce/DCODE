@@ -15,6 +15,7 @@ export class DesktopLifecycle {
   private phase: ConnectionPhase = 'disconnected'
   private blocker: number | null = null
   private permissions = new Set<string>()
+  private interaction?: string
   private completed = new Set<string>()
   private disposed = false
   constructor(private preferences: DesktopPreferences, private readonly host: LifecycleHost) {}
@@ -32,6 +33,11 @@ export class DesktopLifecycle {
         this.notify('DCODE 需要授权', '打开工作台查看并处理待审批操作。')
       }
       this.permissions = next
+      const current = event.snapshot.interaction
+      if (current && this.interaction !== current.hostCallId && this.preferences.notifyPermission) {
+        this.notify(current.kind === 'plan' ? 'DCODE 有计划待审阅' : 'DCODE 等待你的回答', '打开工作台查看当前对话。')
+      }
+      this.interaction = current?.hostCallId
     }
     const done = event.type === 'stream' && (event.message.type === 'turn_done' || event.message.type === 'turn_error')
     if (!done && event.type !== 'turn_interrupted') return

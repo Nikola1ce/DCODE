@@ -151,7 +151,7 @@ describe('Git 服务', () => {
   it('首次提交前可暂存/取消暂存，通配符文件名按字面匹配', async () => {
     await writeFile(join(root, '[one].txt'), 'first\n')
     await writeFile(join(root, 'o.txt'), 'second\n')
-    expect((await service.diff(root, '[one].txt', false)).text).toContain('first')
+    expect((await service.diff(root, '[one].txt', false)).text).toContain('@@ -0,0 +1,1 @@\n+first')
     await service.stage(root, '[one].txt', true)
     let status = await service.status(root)
     expect(status.entries.find((entry) => entry.path === '[one].txt')?.index).toBe('A')

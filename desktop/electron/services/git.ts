@@ -7,7 +7,6 @@ import { samePath } from '../workspaceAccess.js'
 import { DesktopFault } from '../errors.js'
 import { relativePath } from './validation.js'
 import { workspacePath, WorkspaceService } from './workspace.js'
-import { buildCheckpointFileDiff } from '../../../src/core/checkpoint.js'
 import { runGit as run } from './gitCommand.js'
 import { gitBranchInput, gitRemoteInput } from './gitInput.js'
 import type { GitBranchInput, GitBranches, GitRemoteInput, GitCommit, GitEntry, GitStatus, TextDiff } from '../../shared/services.js'
@@ -208,9 +207,17 @@ export class GitService {
     const entry = status.entries.find((item) => item.path === path)
     if (!staged && entry?.index === '?') {
       const preview = await new WorkspaceService().read(cwd, path)
-      if (preview.kind === 'binary') return { text: '新增二进制文件', truncated: false }
-      const diff = buildCheckpointFileDiff('', preview.text)
-      return { text: diff.preview, truncated: preview.truncated || diff.truncated }
+      if (preview.kind !== 'text') return { text: preview.kind === 'image' ? '新增图片文件' : '新增二进制文件', truncated: false }
+      if (!preview.text) return { text: '新增空文件', truncated: false }
+      // 未跟踪文件只有新增行。与 Git 已跟踪文件使用同一种统一补丁格式和有界行数。
+      const newline = preview.text.endsWith('\n')
+      const lines = (newline ? preview.text.slice(0, -1) : preview.text).split('\n', 1001)
+      const truncated = preview.truncated || lines.length > 1000
+      const visible = lines.slice(0, 1000)
+      const patch = ['--- /dev/null', '+++ b/' + path, '@@ -0,0 +1,' + visible.length + ' @@',
+        ...visible.map(line => '+' + line.replace(/\r$/, ''))]
+      if (!truncated && !newline) patch.push('\\ No newline at end of file')
+      return { text: patch.join('\n'), truncated }
     }
     const text = await run(cwd, ['diff', '--no-ext-diff', '--no-textconv', ...(staged ? ['--cached'] : []), '--', ...paths])
     const limit = 256 * 1024

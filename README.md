@@ -7,9 +7,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D18-green.svg)](https://nodejs.org/)
 
-DCODE 是一个运行在终端中的 AI 编程助手，借鉴 Claude Code 的整体架构（Agent 主循环 + 工具系统 + 全屏 TUI + 斜杠命令 + 会话/记忆/上下文压缩），支持 **智谱 AI、DeepSeek、OpenAI**。**新配置默认使用智谱 AI 的免费模型 `glm-4.7-flash`**，在 [智谱开放平台](https://open.bigmodel.cn/usercenter/apikeys) 获取 API Key 即可开始；也可切换至 DeepSeek / OpenAI 等其它 Provider。
+DCODE 是一款支持桌面工作台和终端的 AI 编程助手。两端共用会话、项目规则、文件检查点和模型配置。**新配置默认使用智谱 AI 的免费模型 `glm-4.7-flash`**，可以在[智谱开放平台](https://open.bigmodel.cn/usercenter/apikeys)获取 API Key。
 
-2026-10-23 更新：补齐 GPT-6.1 Sol、GPT-6 Luna、GLM-5.3 Flash/FlashX；OpenAI GPT-5+ 使用 Responses API，支持完整的工具调用续接。OpenAI 新配置默认 `gpt-6-luna`，已有配置保留用户所选模型，可用 `/model` 切换。修复项、性能测试及验证范围见 [项目审查与升级说明](项目审查与升级说明.md)。
+2026-12-19 更新了桌面工作台和三家供应商的模型适配。模型目录包含 [OpenAI GPT-6.3 Astra、GPT-6.2 Sol 和 GPT-6.1 Terra](https://developers.openai.com/api/docs/models)、[智谱 GLM-5.4](https://docs.bigmodel.cn/cn/guide/start/migrate-to-glm-new) 和 [DeepSeek Flash](https://api-docs.deepseek.com/quick_start/pricing/)。沿用已有配置，OpenAI 新配置默认 `gpt-6-luna`。GPT-5 及后续系列通过 Responses API 续接工具调用。具体可用模型与费用以所用账号和服务为准。
 
 相对 Claude Code，DCODE 已完成 **MCP、子代理、后台 Shell、Web 工具、Hooks、Skills、文件检查点、Git 集成、多 Provider** 等核心能力（详见 [功能对比与路线图](docs/优化计划_DCODE_vs_ClaudeCode.md)）。
 
@@ -24,6 +24,7 @@ DCODE 是一个运行在终端中的 AI 编程助手，借鉴 Claude Code 的整
 
 ## 目录
 
+- [桌面工作台](#桌面工作台)
 - [特性](#特性)
 - [环境要求](#环境要求)
 - [快速开始（5 分钟）](#快速开始5-分钟)
@@ -52,6 +53,41 @@ DCODE 是一个运行在终端中的 AI 编程助手，借鉴 Claude Code 的整
 - [功能路线图](#功能路线图)
 - [开源协议](#开源协议)
 
+## 桌面工作台
+
+**Windows 便携版**请将整个目录解压到可写位置，再双击 `DCODE.exe`。移动时一起复制 `resources` 和运行库。本地构建未经代码签名。首次打开在「设置 → 模型与连接」中配置供应商，随后选择项目文件夹。密钥沿用 CLI 的 `~/.dcode/config.json` 明文配置或环境变量。Git 操作需要系统 Git。
+
+| 操作 | 入口 |
+| --- | --- |
+| 打开项目、新建会话、命令面板、查看全部快捷键 | `Ctrl+O`、`Ctrl+N`、`Ctrl+K`、`Ctrl+/` |
+| 切换模型、推理强度、上下文窗口 | `Alt+M`、`Ctrl+Shift+M`、输入栏的用量圆环 |
+| 引用文件或选区、附图、恢复上次请求 | 输入 `@`，或从预览引用。支持图片的模型可粘贴或拖入一张截图。草稿为空时按 `↑` 恢复正文 |
+| 先规划再执行 | `Ctrl+Shift+L` 开启只读规划。可在计划卡上给出反馈，采用后再发起实施。写入和命令仍受审批控制 |
+| 处理提问或审批、查看本轮改动 | `Ctrl+Shift+A` 聚焦待处理卡片，`Ctrl+Shift+R` 打开审阅，可逐块回退和撤销 |
+| 在会话或文件内查找 | `Ctrl+F` 查找，`F3` / `Shift+F3` 定位下一处或上一处。文件正文聚焦后 `Ctrl+G` 跳行 |
+| 对照文件与对话 | `Ctrl+P` 打开文件，`Ctrl+Shift+B` 切换分屏。拖动分隔线调整比例，双击恢复等宽 |
+| 定位项目文件 | 点击回复中的相对路径或 `文件名:行号` 可跳转到预览。点击预览顶部的文件夹图标，在系统文件管理器中定位文件 |
+
+模型菜单显示当前服务和已配置的其他服务。Ollama 可保存本地地址和模型，无需填写密钥。同一会话切换供应商会保留对话。下次发送时，历史正文和工具上下文会随请求提交给新供应商。需要隔离内容时先新建会话。图片仅随本轮请求发送，不存入草稿或会话记录。模型切换本身不会发起推理请求。
+
+### 从源码运行桌面版
+
+使用 Node.js 20.19 或更高版本，在仓库根目录执行以下命令。
+
+```sh
+npm ci
+npm --prefix desktop ci
+npm run build
+npm run desktop:build
+npm run desktop:start
+```
+
+- `npm test` 和 `npm run desktop:test` 分别运行内核与桌面单元测试。
+- `npm run desktop:check` 重新构建两端，在临时用户目录中用 Electron 和本地模拟接口验证工作流，截图保存在 `desktop/dist/checks/`。
+- 在 Windows 下执行 `npm run desktop:pack` 生成 `desktop/dist/DCODE-win32-<架构>/`。脚本会实际运行包内终端和内核，在隔离测试通过后输出目录。已有版本会保留，新目录带时间戳。
+
+更多操作及限制见[桌面工作台使用说明](docs/DCODE-Desktop-设计方案.md#当前版本的使用入口)。
+
 ## 特性
 
 ### 核心 Agent 与 Provider
@@ -60,7 +96,7 @@ DCODE 是一个运行在终端中的 AI 编程助手，借鉴 Claude Code 的整
 - **DeepSeek 原生适配**：`deepseek-flash`（V4.1 Flash）/ `deepseek-v4-pro`，支持工具调用与思维链；`deepseek-v4-flash` 为兼容别名。已下线的 `deepseek-chat` / `deepseek-reasoner` 请改用 `deepseek-flash`。
 - **流式输出**：边生成边显示，支持 `Esc` 中断；兼容各 Provider 的累计全文、局部段落重放、短列表前缀重放等 chunk 归一化，避免回答复读。
 - **上下文自动压缩（阈值随模型动态变化）**：默认触发阈值 = **当前生效模型最大上下文长度 × 90%**，不再隐藏封顶到 120K；可用 `DCODE_COMPACT_MAX_TOKENS` 显式设置更低上限。状态栏与自动压缩共用实际发送历史及工具定义的 token 估算。`/compact` 可手动触发；无效、未完成或未节省空间的摘要不会覆盖历史。
-- **多档最大上下文长度选择**：对支持多档上限的模型（如智谱 `glm-4-long` 的 128K/200K/1M、本地后端等），`/model context [档位]` 可在候选档位间切换；选择会持久化并同时影响进度条上限与压缩阈值（其余模型为官方单一最大值）。
+- **本地上下文窗口**可通过 `/model context [档位]` 调整，偏好按供应商和模型保存。较小档位让长会话更早压缩，服务端容量保持不变。
 - **会话持久化**：`~/.dcode/sessions/`，`-c` 继续 / `-r` 恢复；JSONL 同时记录消息与 Agent 运行事件，恢复时修复中断的工具调用。
 - **项目记忆**：读取 `DCODE.md`；`/init` 可自动生成。
 
@@ -88,7 +124,7 @@ DCODE 是一个运行在终端中的 AI 编程助手，借鉴 Claude Code 的整
 - **自定义忽略 `.dcodeignore`**：格式同 `.gitignore`，与默认噪声目录、`.gitignore` 合并（`.dcodeignore` 优先级最高、支持 `!` 反忽略），统一作用于 `glob` / `grep` / `list_dir`
 - **额外工作目录 `/add-dir`**：把 cwd 之外的目录加入工作上下文（项目级持久化到 `.dcode/workspace.json`），所有文件工具可安全访问；支持 `list` / `remove` / `clear`
 - **代码审查 `/review`**（别名 `/cr`）：审查工作区/已暂存/分支差异或指定文件，可叠加安全/性能/可读性/最佳实践聚焦维度，结果按 Critical / Warning / Suggestion 分级
-- **Extended Thinking 预算**：推理强度 `low/medium/high/max` 四级（`/effort`），可选 `--thinking-budget` / `/thinking-budget` token 预算；DeepSeek 支持 low/high/max，medium 归并为 high
+- **推理强度**使用 `/effort` 设置。支持 `none / low / medium / high / xhigh / max`，实际可用档位取决于模型。DeepSeek 可关闭思考或使用 `low / high / max`，GLM-5.4 始终开启思考。仅部分后端支持 `--thinking-budget`。
 - **终端内 Diff 查看器**：权限弹窗的 diff 带新旧行号列、`@@` hunk 头与上下文折叠、增绿删红加粗高亮，大文件只展示变更块而非整文件截断
 - **自动更新 `/update`**：检测 GitHub 最新版本并执行 `git pull + npm install + build`（或 `npm update -g`）
 
@@ -406,7 +442,7 @@ DeepSeek 示例：
   "provider": "deepseek",
   "apiKey": "sk-你的密钥",
   "baseURL": "https://api.deepseek.com",
-  "model": "deepseek-v4-flash"
+  "model": "deepseek-flash"
 }
 ```
 
@@ -671,7 +707,7 @@ dcode --plan
 | `--auto` | 自动接受编辑模式（文件读写免确认） |
 | `--bypass` | 跳过所有权限确认（危险；无头模式下等同自动批准） |
 | `--dangerously-skip-permissions` | 同 `--bypass` |
-| `--reasoning-effort <low\|medium\|high\|max>` | 推理强度（Thinking 模式下生效；DeepSeek 支持 low/high/max，medium 归并为 high） |
+| `--reasoning-effort <none\|low\|medium\|high\|xhigh\|max>` | 为本次运行指定推理强度，按模型能力映射 |
 | `--thinking-budget <整数>` | 思维链 token 预算（约束 `thinking.budget_tokens`，仅支持该参数的 Provider 生效） |
 | `-v, --version` | 显示版本 |
 | `-h, --help` | 显示帮助 |
@@ -685,7 +721,7 @@ dcode --plan
 | `/help` | 显示所有命令 |
 | `/about` | 关于（版本与制作人） |
 | `/model [名称]` | 查看或切换模型（智谱免费模型带 ★ 标记） |
-| `/model context [档位]` | 查看或设置当前模型的最大上下文长度（影响进度条上限与压缩阈值；仅多档模型可切换） |
+| `/model context [档位]` | 查看或设置本地窗口，调整用量显示和自动压缩阈值 |
 | `/provider [id]` | 查看或切换 LLM Provider（`zhipu` / `deepseek` / `openai`） |
 | `/proxy [地址\|clear]` | 查看或设置 HTTP(S) 代理（OpenAI 等国外 API 常用） |
 | `/cost` | 显示 token 用量与预估成本 |
@@ -696,7 +732,7 @@ dcode --plan
 | `/resume` | 从历史会话中恢复 |
 | `/theme` | 切换暗/亮主题 |
 | `/thinking` | 开关思维链展示 |
-| `/effort [low\|medium\|high\|max]` | 查看或切换推理强度（Thinking 模式下传给 API；DeepSeek 的 medium 归并为 high） |
+| `/effort [none\|low\|medium\|high\|xhigh\|max]` | 查看或切换推理强度，显示当前模型实际生效的档位 |
 | `/thinking-budget [N\|clear]`（别名 `/budget`） | 查看或设置思维链 token 预算 |
 | `/mcp [list\|resources\|prompts\|reload]` | 查看/管理 MCP Server 连接 |
 | `/shells`（别名 `/bg`） | 查看后台 Shell 状态 |
@@ -955,7 +991,7 @@ src/
 | **P0 核心** | ✅ 已完成 | MCP、子代理 Task、后台 Shell、Web Fetch/Search |
 | **P1 工程** | ✅ 已完成 | Hooks、Skills、文件检查点、Git `/commit` `/pr` |
 | **P2 体验** | ✅ 已完成 | **多 Provider**（智谱/DeepSeek/OpenAI）+ Provider 感知计费、流式去重、**安全加固**（SSRF/项目信任/无头权限）、`.dcodeignore`、`/review`、`/add-dir`、Notebook 工具、终端 Diff 增强、Extended Thinking 预算、**上下文进度条 + 多档上下文长度选择（动态压缩阈值）**、自动更新 `/update` |
-| **P2 待办** | ⏳ 规划中 / 进行中 | 图像多模态、DCODE 反向 MCP Server 模式 |
+| **P2 待办** | ⏳ 规划中 / 进行中 | 多图上下文、DCODE 反向 MCP Server 模式 |
 
 > 详细实现说明与文件级变更见 [功能差距分析与优化计划](docs/优化计划_DCODE_vs_ClaudeCode.md)。
 

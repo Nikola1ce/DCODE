@@ -35,7 +35,7 @@ async function collect(client: OpenAICompatibleClient, params: Partial<StreamCha
 
 beforeEach(() => vi.clearAllMocks())
 describe('Responses 新模型工具调用', () => {
-  it.each(['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-luna'])('%s 使用 Responses，保留强度及可选工具参数', async (model) => {
+  it.each(['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-luna'])('%s 使用 Responses，保留强度及可选工具参数', async (model) => {
     sdk.responses.mockResolvedValue(events(done([messageItem('完成')])))
     const result = await collect(new OpenAICompatibleClient(config), { model, reasoningEffort: 'max' })
     const body = sdk.responses.mock.calls[0][0]
@@ -48,6 +48,64 @@ describe('Responses 新模型工具调用', () => {
     expect(sdk.chat).not.toHaveBeenCalled()
     expect(sdk.options).toHaveBeenCalledWith(expect.objectContaining({ maxRetries: 0 }))
     expect(result.at(-1)).toMatchObject({ type: 'done', usage: { prompt_tokens: 100, completion_tokens: 20, prompt_cache_hit_tokens: 40 } })
+  })
+
+  it.each([
+    ['gpt-6.3-astra', 'none', 'low'], ['gpt-6.2-sol', 'none', 'low'], ['gpt-6.1-terra', 'none', 'none'],
+    ['gpt-6.3-astra-2026-12-01', 'xhigh', 'xhigh'], ['gpt-5.4-mini', 'max', 'xhigh'],
+  ] as const)('%s 把 %s 映射为 %s，保留请求快照、图片与缓存写入明细', async (model, reasoningEffort, expected) => {
+    const frame = done([messageItem('完成')])
+    Object.assign(frame.response.usage.input_tokens_details, { cache_write_tokens: 50, cache_write_tokens_details: { ttl_30m_tokens: 35, ttl_12h_tokens: 15 } })
+    sdk.responses.mockResolvedValueOnce(events(frame))
+    const imageDataUrl = 'data:image/jpeg;base64,/9j/'
+    const result = await collect(new OpenAICompatibleClient(config), { model, reasoningEffort,
+      messages: [{ role: 'user', content: '检查图片', imageDataUrl }] })
+    expect(sdk.responses.mock.calls[0][0]).toMatchObject({ model, reasoning: { effort: expected }, input: [
+      { role: 'user', content: [{ type: 'input_text', text: '检查图片' }, { type: 'input_image', image_url: imageDataUrl }] },
+    ] })
+    expect(result.at(-1)).toMatchObject({ usage: { prompt_cache_write_tokens: 50, prompt_tokens_details: {
+      cached_tokens: 40, cache_write_tokens_details: { ttl_12h_tokens: 15 },
+    } } })
+  })
+
+  it('DeepSeek 带工具的多轮请求保留先前常规回答和工具调用的推理，不混入其他供应商的字段', async () => {
+    const messages: DeepMessage[] = [
+      { role: 'assistant', content: '首轮', reasoning: '完整历史推理', reasoningProvider: 'deepseek' },
+      { role: 'assistant', content: '上一个供应商', reasoning: '其他服务', reasoningProvider: 'zhipu' },
+      { role: 'assistant', content: 'Responses 历史', reasoning: '摘要', responseOutput: [messageItem('完成')] as DeepMessage['responseOutput'] },
+      { role: 'user', content: '读文件' },
+      { role: 'assistant', content: '', reasoning: '工具推理', toolCalls: [{ id: 'call_1', name: 'read_file', argsJson: '{}' }] },
+      { role: 'tool', toolCallId: 'call_1', content: '结果' },
+    ]
+    const client = new OpenAICompatibleClient({ ...config, provider: 'deepseek' })
+    for (const withTools of [true, false]) {
+      sdk.chat.mockResolvedValueOnce(events({ choices: [{ delta: { reasoning_content: '本轮推理', content: '完成' }, finish_reason: 'stop' }] }))
+      const result = await collect(client, { model: 'deepseek-flash', messages, tools: withTools ? tools : [], reasoningEffort: 'xhigh' })
+      const body = sdk.chat.mock.calls.at(-1)![0]
+      expect(body.temperature).toBeUndefined()
+      expect(body.reasoning_effort).toBe('high')
+      expect(body.messages.flatMap((message: any) => message.reasoning_content ?? [])).toEqual(withTools ? ['完整历史推理', '工具推理'] : [])
+      expect(body.messages.at(-1)).toEqual({ role: 'tool', content: '结果', tool_call_id: 'call_1' })
+      expect(result.at(-1)).toMatchObject({ message: { reasoning: '本轮推理', reasoningProvider: 'deepseek' } })
+    }
+  })
+
+  it.each(['glm-5.4', 'glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx'])('%s 强制推理，保留历史，纯文本请求不带工具流开关', async model => {
+    sdk.chat.mockResolvedValueOnce(events({ choices: [{ delta: { content: '完成' }, finish_reason: 'stop' }] }))
+    const client = new OpenAICompatibleClient({ ...config, provider: 'zhipu', showThinking: false })
+    await collect(client, { model, tools: [], reasoningEffort: 'none', messages: [
+      { role: 'assistant', content: '历史', reasoning: '上轮推理', reasoningProvider: 'zhipu' }, { role: 'user', content: '继续' },
+    ] })
+    expect(sdk.chat.mock.calls[0][0]).toMatchObject({ reasoning_effort: 'low', thinking: { type: 'enabled', clear_thinking: false },
+      temperature: 1, messages: [{ reasoning_content: '上轮推理' }, { content: '继续' }] })
+    expect(sdk.chat.mock.calls[0][0]).not.toHaveProperty('tool_stream')
+  })
+
+  it.each([['glm-5.2', 'zhipu'], ['deepseek-flash', 'deepseek']] as const)('%s 的 none 不发送强度', async (model, provider) => {
+    sdk.chat.mockResolvedValueOnce(events({ choices: [{ delta: { content: '完成' }, finish_reason: 'stop' }] }))
+    await collect(new OpenAICompatibleClient({ ...config, provider }), { model, reasoningEffort: 'none' })
+    expect(sdk.chat.mock.calls[0][0].thinking).toEqual({ type: 'disabled' })
+    expect(sdk.chat.mock.calls[0][0]).not.toHaveProperty('reasoning_effort')
   })
 
   it('工具往返保留加密推理和 call_id，会话序列化后仍可续接', async () => {

@@ -195,6 +195,11 @@ describe('providers/registry', () => {
     ])
   })
 
+  it.each(['custom', 'ollama'] as const)('%s 保留与其它服务同名的已配置模型', provider => {
+    const opts = getModelSelectOptions(baseConfig({ provider, model: 'gpt-6.3-astra' }))
+    expect(opts.map(item => item.value).filter(value => value === 'gpt-6.3-astra')).toHaveLength(1)
+  })
+
   it('getModelSelectOptions 智谱含默认免费 hint', () => {
     const opts = getModelSelectOptions(
       baseConfig({ provider: 'zhipu', model: DEFAULT_ZHIPU_MODEL }),

@@ -2,14 +2,10 @@
 // 用于：
 //   1) 状态栏上下文进度条把「已用 / 总量」按模型真实窗口展示，而不是固定用压缩阈值；
 //   2) 自动压缩阈值 = 当前生效上下文窗口 × COMPACT_THRESHOLD_RATIO（不再用固定常量，随模型切换）。
-// 数据来源为各家官方文档公开的最大上下文长度（截至 2026-06），未知模型回退到按 Provider 的保守缺省值。
+// 数据来源为各家官方文档公开的最大上下文长度，未知模型回退到按 Provider 的保守缺省值。
 //
-// 「多档上下文长度」说明：少数模型/后端允许在多个上下文上限之间选择
-//   - 本地 Ollama：num_ctx 可由用户按显存自由设定（这里给出常见档位供选择）；
-//   - 自定义 OpenAI 兼容后端：上限因部署而异，给出常见档位；
-//   - 个别云端模型也提供长短两档（如智谱 glm-4-long）。
-// 对这类模型，getModelContextOptions 返回「多个候选档位」，UI 可让用户选择；
-// 其余绝大多数模型只有官方单一最大值（候选列表只含一项）。
+// 多档上下文用于调整本地用量显示和自动压缩时机，不会改变服务端上下文容量。
+// 对较长的云端窗口，用户可选择提前压缩。Ollama 和自定义服务需按实际部署上限选择。
 // 用户选定的档位通过 config.modelContextOverrides 持久化，并由 resolveContextWindow 解析为最终生效值。
 // 制作人：Moriarty_Dox
 
@@ -20,6 +16,7 @@ import {
   resolveCompactMaxAbsThreshold,
 } from '../constants.js'
 import type { ProviderId } from './types.js'
+import { normalizeOpenAIModelId } from './openaiModels.js'
 
 // 常用上下文窗口刻度。
 // 统一采用「十进制」口径（128K=128000）而非 2 的幂（131072），
@@ -54,22 +51,23 @@ const FALLBACK_CONTEXT = CTX_64K
 // DeepSeek 各模型上下文窗口。
 // DeepSeek V4 系列（2026-04-24 发布）官方为 1M，且「1M 是所有官方服务的默认上下文长度」
 // （来源：DeepSeek API Docs / 官方 HuggingFace README，V4-Pro 与 V4-Flash 均为 1M）。
-// 旧别名 deepseek-chat / deepseek-reasoner 现路由到 V4-Flash（2026-07-24 UTC 后下线），同为 1M。
+// 旧别名仅为历史配置保留。
 const DEEPSEEK_CONTEXT: Record<string, number> = {
   'deepseek-v4-flash': CTX_1M,
+  'deepseek-v4-flash-vision-exp': CTX_1M,
   [DEFAULT_MODEL]: CTX_1M,
   [PRO_MODEL]: CTX_1M,
   'deepseek-chat': CTX_1M,
   'deepseek-reasoner': CTX_1M,
 }
 
-// OpenAI 各模型上下文窗口（数据来源：developers.openai.com/api/docs/models 与 OpenRouter，2026-06）。
-//   - 前沿 gpt-5.5 / 5.4 系列：官方 API 为 1.05M（1,050,000 = 922K 输入 + 128K 输出）；
-//     注意 Codex 客户端内对 5.5 限制为 400K，但本项目走 API 直连，按官方 API 口径 1.05M；
-//   - gpt-5.3-codex / 5.2 / 5.1 / 5 系列：400K（128K 输出）；
-//   - o3 / o3-pro：200K；
-//   - gpt-4.1 系列：1M；gpt-4o 系列：128K。
+// 采用官方 API 窗口。5.4 mini/nano 仅 400K，不能按 5.4 主模型计算。
 const OPENAI_CONTEXT: Record<string, number> = {
+  'gpt-6.3-astra': CTX_1_05M,
+  'gpt-6.2-astra': CTX_1_05M,
+  'gpt-6.2-sol': CTX_1_05M,
+  'gpt-6.1-terra': CTX_1_05M,
+  'gpt-6-sol': CTX_1_05M,
   'gpt-6-astra': CTX_1_05M,
   'gpt-6.1-sol': CTX_1_05M,
   'gpt-6-luna': CTX_1_05M,
@@ -81,8 +79,8 @@ const OPENAI_CONTEXT: Record<string, number> = {
   'gpt-5.5-pro': CTX_1_05M,
   'gpt-5.4': CTX_1_05M,
   'gpt-5.4-pro': CTX_1_05M,
-  'gpt-5.4-mini': CTX_1_05M,
-  'gpt-5.4-nano': CTX_1_05M,
+  'gpt-5.4-mini': CTX_400K,
+  'gpt-5.4-nano': CTX_400K,
   'gpt-5.3-codex': CTX_400K,
   'gpt-5.2': CTX_400K,
   'gpt-5.2-pro': CTX_400K,
@@ -101,12 +99,9 @@ const OPENAI_CONTEXT: Record<string, number> = {
   'gpt-4o-mini': CTX_128K,
 }
 
-// 智谱 GLM 各模型上下文窗口（数据来源：docs.bigmodel.cn 模型概览，2026-06）。
-//   - GLM-5.1/5/5-turbo/4.7/4.7-flash/4.7-flashx/4.6/4.5/4.5-x 系列：200K；
-//   - glm-4-flash/4.5-air/4.5-airx/4-flashx-250414：128K；
-//   - glm-4-long：1M（官方超长输入型号）。
-// 注：官方并无「glm-5-air」型号（高性价比轻量档为 glm-4.5-air = 128K），故不登记，避免凭空给出错误窗口。
+// 智谱 GLM 各模型上下文窗口（docs.bigmodel.cn 模型概览）。
 const ZHIPU_CONTEXT: Record<string, number> = {
+  'glm-5.4': CTX_1M,
   'glm-5.3': CTX_1M,
   'glm-5.3-flash': CTX_1M,
   'glm-5.3-flashx': CTX_1M,
@@ -114,11 +109,13 @@ const ZHIPU_CONTEXT: Record<string, number> = {
   'glm-5.1': CTX_200K,
   'glm-5': CTX_200K,
   'glm-5-turbo': CTX_200K,
+  'glm-5v-turbo': CTX_200K,
   'glm-4.7': CTX_200K,
   'glm-4.7-flash': CTX_200K,
   'glm-4.7-flashx': CTX_200K,
   'glm-4.6': CTX_200K,
-  'glm-4.5': CTX_200K,
+  'glm-4.6v-flash': CTX_128K,
+  'glm-4.5': CTX_128K,
   'glm-4.5-x': CTX_200K,
   'glm-4-flash': CTX_128K,
   'glm-4.5-air': CTX_128K,
@@ -133,18 +130,20 @@ const ZHIPU_CONTEXT: Record<string, number> = {
 // 值会在 getModelContextOptions 中统一去重、升序、过滤掉超过最大档的项。
 // DeepSeek V4 官方最大 1M；这里额外给出 128K/256K/512K 较小档，便于用户按需选择较小窗口
 // 以更早触发自动压缩、控制上下文成本（最大档 1M 为默认）。注意：Think Max 推理模式官方建议 ≥384K。
-const DEEPSEEK_V4_OPTIONS = [CTX_128K, CTX_256K, CTX_512K, CTX_1M]
+const LONG_1M_OPTIONS = [CTX_128K, CTX_256K, CTX_512K, CTX_1M]
 const DEEPSEEK_OPTIONS: Record<string, number[]> = {
-  'deepseek-v4-flash': DEEPSEEK_V4_OPTIONS,
-  [DEFAULT_MODEL]: DEEPSEEK_V4_OPTIONS,
-  [PRO_MODEL]: DEEPSEEK_V4_OPTIONS,
-  'deepseek-chat': DEEPSEEK_V4_OPTIONS,
-  'deepseek-reasoner': DEEPSEEK_V4_OPTIONS,
+  'deepseek-v4-flash': LONG_1M_OPTIONS,
+  'deepseek-v4-flash-vision-exp': LONG_1M_OPTIONS,
+  [DEFAULT_MODEL]: LONG_1M_OPTIONS,
+  [PRO_MODEL]: LONG_1M_OPTIONS,
+  'deepseek-chat': LONG_1M_OPTIONS,
+  'deepseek-reasoner': LONG_1M_OPTIONS,
 }
 
-const OPENAI_OPTIONS: Record<string, number[]> = {}
+// 本地压缩档位，选 272K 可在达到 OpenAI 长输入价格分界前启动摘要。
+const OPENAI_LONG_OPTIONS = [CTX_128K, 272 * K, CTX_512K, CTX_1_05M]
 
-// 智谱 glm-4-long 支持超长上下文，但实际任务未必都需要 1M；给出长短两档便于按需选择、并据此设定压缩阈值。
+// 保留 glm-4-long 原有的 200K 本地档位，兼容已保存的压缩偏好。
 const ZHIPU_OPTIONS: Record<string, number[]> = {
   'glm-4-long': [CTX_128K, CTX_200K, CTX_1M],
 }
@@ -163,27 +162,9 @@ const GENERIC_LOCAL_OPTIONS = [CTX_8K, CTX_16K, CTX_32K, CTX_64K, CTX_128K]
  * @param model 模型名。
  * @returns 命中的窗口 token 数；未命中返回 undefined。
  */
-function lookup(table: Record<string, number>, model: string): number | undefined {
-  if (model in table) return table[model]
+function lookup<T>(table: Record<string, T>, model: string): T | undefined {
   const lower = model.toLowerCase()
-  if (lower in table) return table[lower]
-  return undefined
-}
-
-/**
- * 在「模型→候选档位数组」表中按精确名与小写名查表。
- * @param table 多档候选表。
- * @param model 模型名。
- * @returns 命中的候选数组；未命中返回 undefined。
- */
-function lookupOptions(
-  table: Record<string, number[]>,
-  model: string,
-): number[] | undefined {
-  if (model in table) return table[model]
-  const lower = model.toLowerCase()
-  if (lower in table) return table[lower]
-  return undefined
+  return Object.hasOwn(table, lower) ? table[lower] : undefined
 }
 
 /**
@@ -200,7 +181,7 @@ export function getModelContextWindow(providerId: ProviderId, model: string): nu
   let hit: number | undefined
   if (trimmed) {
     if (providerId === 'deepseek') hit = lookup(DEEPSEEK_CONTEXT, trimmed)
-    else if (providerId === 'openai') hit = lookup(OPENAI_CONTEXT, trimmed)
+    else if (providerId === 'openai') hit = lookup(OPENAI_CONTEXT, normalizeOpenAIModelId(trimmed))
     else if (providerId === 'zhipu') hit = lookup(ZHIPU_CONTEXT, trimmed)
   }
 
@@ -225,10 +206,10 @@ export function getModelContextOptions(providerId: ProviderId, model: string): n
   // 1) 先取该模型显式登记的候选；2) 否则对「上限因部署而异」的本地/自定义后端给通用档位；3) 再否则只有最大档一项。
   let raw: number[] | undefined
   if (trimmed) {
-    if (providerId === 'deepseek') raw = lookupOptions(DEEPSEEK_OPTIONS, trimmed)
-    else if (providerId === 'openai') raw = lookupOptions(OPENAI_OPTIONS, trimmed)
-    else if (providerId === 'zhipu') raw = lookupOptions(ZHIPU_OPTIONS, trimmed)
-    else if (providerId === 'ollama') raw = lookupOptions(OLLAMA_OPTIONS, trimmed)
+    if (providerId === 'deepseek') raw = lookup(DEEPSEEK_OPTIONS, trimmed)
+    else if (providerId === 'openai' && maxWindow === CTX_1_05M) raw = OPENAI_LONG_OPTIONS
+    else if (providerId === 'zhipu') raw = lookup(ZHIPU_OPTIONS, trimmed) ?? (maxWindow === CTX_1M ? LONG_1M_OPTIONS : undefined)
+    else if (providerId === 'ollama') raw = lookup(OLLAMA_OPTIONS, trimmed)
   }
   if (!raw && (providerId === 'ollama' || providerId === 'custom')) {
     raw = GENERIC_LOCAL_OPTIONS
@@ -364,7 +345,7 @@ export function renderModelSwitchContextHint(
   const current = resolveContextWindow(providerId, model, overrides)
   const labels = options.map((o) => formatContextWindowLabel(o)).join(' / ')
   return (
-    `该模型支持多档最大上下文长度（${labels}），当前 ${formatContextWindowLabel(current)}。\n` +
-    `可用 /model context <档位> 调整；当前自动压缩阈值为 ${describeCompactThreshold(current)}。`
+    `本地上下文窗口可选 ${labels}，当前 ${formatContextWindowLabel(current)}。\n` +
+    `可用 /model context <档位> 调整自动压缩时机，当前阈值为 ${describeCompactThreshold(current)}。`
   )
 }

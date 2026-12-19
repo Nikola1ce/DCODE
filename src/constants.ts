@@ -277,10 +277,8 @@ export const ENV_DCODE_PROXY = 'DCODE_PROXY'
 export const ENV_HTTPS_PROXY = 'HTTPS_PROXY'
 export const ENV_HTTP_PROXY = 'HTTP_PROXY'
 
-// Thinking 模式下面向用户的推理强度档位（仅 thinking 启用时生效）。
-// 提供 low / medium / high / max 四级精细控制，对齐 Claude / o 系列等主流推理模型的强度语义；
-// 不同 Provider 的真实可用值不一，由 mapEffortToDeepSeek 等映射函数在请求前归一化。
-export const REASONING_EFFORTS = ['low', 'medium', 'high', 'max'] as const
+// 所有可保存的推理偏好。模型可用档位及映射见 providers/modelCapabilities.ts。
+export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
 
 // 默认推理强度：兼顾质量与成本，作为配置缺省与请求兜底。
@@ -296,10 +294,8 @@ export function isValidReasoningEffort(value: string): value is ReasoningEffort 
 }
 
 /**
- * 将统一的四级推理强度映射为 DeepSeek 实际接受的取值。
- * DeepSeek 接受 low / high / max（medium 在服务端同样映射为 high），
- * 因此 low 原样发送，让用户选择低强度时真正缩短思维链、节省输出 token。
- * @param effort 面向用户的四级强度。
+ * DeepSeek 思考开启时仅接受 low / high / max。关闭由 thinking.type 单独表达。
+ * @param effort 面向用户的推理强度。
  * @returns DeepSeek 兼容的 reasoning_effort 值（'low' | 'high' | 'max'）。
  */
 export function mapEffortToDeepSeek(effort: ReasoningEffort): 'low' | 'high' | 'max' {

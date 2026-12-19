@@ -6,6 +6,7 @@
 
 import { COMPACT_TOKEN_THRESHOLD } from '../constants.js'
 import { getCompactThreshold } from '../providers/contextWindow.js'
+import { replayReasoningFor } from '../providers/modelCapabilities.js'
 import type { LLMClient } from '../providers/types.js'
 import type { DeepMessage } from './types.js'
 import { trimHistoryForRequest } from './historyTrim.js'
@@ -76,16 +77,17 @@ export function estimateTextTokens(text: string): number {
  * @param messages 消息历史。
  * @returns 估算 token 总数。
  */
-export function estimateMessagesTokens(messages: DeepMessage[]): number {
+export function estimateMessagesTokens(
+  messages: DeepMessage[],
+  replay: (message: DeepMessage) => boolean = message => !!message.toolCalls?.length,
+): number {
   let total = 0
   for (const m of messages) {
     total += estimateTextTokens(m.content)
     if (m.toolCalls && m.toolCalls.length > 0) {
       for (const tc of m.toolCalls) total += estimateTextTokens(tc.argsJson)
-      // 带工具调用的 assistant 会随请求回传 reasoning_content 并拼入上下文，需一并计入，
-      // 否则上下文占用被低估，自动压缩触发过晚。
-      if (m.reasoning) total += estimateTextTokens(m.reasoning)
     }
+    if (m.reasoning && replay(m)) total += estimateTextTokens(m.reasoning)
   }
   return total
 }
@@ -136,6 +138,7 @@ export async function compactMessages(
   messages: DeepMessage[],
   model: string,
   abortSignal?: AbortSignal,
+  hasTools = true,
 ): Promise<DeepMessage[]> {
   if (abortSignal?.aborted) return messages
   // 与 canCompactMessages 共用完整分组判定，调用方可以避免虚假的压缩开始提示。
@@ -217,9 +220,10 @@ export async function compactMessages(
     const compacted = [...systemMsgs, summaryMsg, ...recent]
     // 摘要也有提示前缀成本；按实际发送视图比较，避免旧工具原文虽然变短，
     // 生成的摘要却比原先已瘦身的输入更大，反而挤占上下文。
+    const replay = replayReasoningFor(client.getProviderId(), model, hasTools)
     if (
-      estimateMessagesTokens(trimHistoryForRequest(compacted)) >=
-      estimateMessagesTokens(trimHistoryForRequest(messages))
+      estimateMessagesTokens(trimHistoryForRequest(compacted), replay) >=
+      estimateMessagesTokens(trimHistoryForRequest(messages), replay)
     ) return messages
     return compacted
   } catch {

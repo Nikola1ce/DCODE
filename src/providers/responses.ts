@@ -5,11 +5,10 @@ import type { ResponseInputItem, ResponseOutputItem } from 'openai/resources/res
 import type { DeepMessage } from '../core/types.js'
 import type { StreamChatParams, StreamEvent } from './types.js'
 import { DEFAULT_REASONING_EFFORT } from '../constants.js'
+import type { DeepSeekUsage } from '../deepseek/pricing.js'
+import { effectiveEffort, getModelCapabilities } from './modelCapabilities.js'
 
-/** GPT-5+ 与 Pro/Codex 使用 Responses，旧模型和其它供应商继续使用兼容接口。 */
-export function usesResponsesApi(model: string): boolean {
-  return /^gpt-(?:[5-9]|\d{2,})(?:[.-]|$)/i.test(model) || /^(?:o\d.*-pro|codex-)/i.test(model)
-}
+export { usesResponsesApi } from './modelCapabilities.js'
 
 export function toResponsesInput(messages: DeepMessage[]): ResponseInputItem[] {
   const input: ResponseInputItem[] = []
@@ -39,9 +38,8 @@ export async function* streamResponses(
   client: OpenAI,
   params: StreamChatParams,
 ): AsyncGenerator<StreamEvent> {
-  const effort = params.reasoningEffort ?? DEFAULT_REASONING_EFFORT
-  // 旧推理系列最高为 high；新系列才接受 max，避免升级影响旧配置。
-  const supportsMax = /^gpt-(?:5\.6|[6-9]|\d{2,})(?:[.-]|$)/i.test(params.model)
+  const caps = getModelCapabilities('openai', params.model)
+  const effort = effectiveEffort(caps, params.reasoningEffort ?? DEFAULT_REASONING_EFFORT)
   const stream = await client.responses.create({
     model: params.model,
     input: toResponsesInput(params.messages),
@@ -53,7 +51,8 @@ export async function* streamResponses(
       // 现有工具含可选参数，不能隐式启用 Responses 默认 strict schema。
       strict: false,
     })),
-    reasoning: { effort: (effort === 'max' && !supportsMax ? 'high' : effort) as 'low' | 'medium' | 'high' },
+    // SDK 4 类型早于 none/xhigh/max。兼容性由上面的能力表校验，传输层不改写字段。
+    reasoning: { effort: effort as 'low' | 'medium' | 'high' },
     store: false,
     include: ['reasoning.encrypted_content'],
     stream: true,
@@ -96,8 +95,7 @@ export async function* streamResponses(
         text = finalText
       }
       // SDK 4 的类型尚未声明新版缓存写入字段，传输层已能原样返回它。
-      const inputDetails = response.usage?.input_tokens_details as
-        { cached_tokens?: number; cache_write_tokens?: number } | undefined
+      const inputDetails = response.usage?.input_tokens_details as DeepSeekUsage['prompt_tokens_details']
       yield {
         type: 'done',
         message: { role: 'assistant', content: text, reasoning: reasoning || undefined,
@@ -108,7 +106,8 @@ export async function* streamResponses(
           completion_tokens: response.usage.output_tokens,
           total_tokens: response.usage.total_tokens,
           prompt_cache_hit_tokens: inputDetails?.cached_tokens ?? 0,
-          prompt_cache_write_tokens: inputDetails?.cache_write_tokens ?? 0,
+          prompt_cache_write_tokens: inputDetails?.cache_write_tokens,
+          prompt_tokens_details: inputDetails,
         } : undefined,
       }
       return

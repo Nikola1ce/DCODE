@@ -16,7 +16,6 @@ import {
   MAX_SOUND_VOLUME,
   isSupportedModelName,
   isValidReasoningEffort,
-  mapEffortToDeepSeek,
   parseThinkingBudget,
   parseSoundVolume,
 } from '../constants.js'
@@ -81,6 +80,7 @@ import {
   resolveProviderProxy,
 } from '../providers/proxy.js'
 import type { ProviderId } from '../providers/types.js'
+import { describeEffort, effortPatch, getModelCapabilities } from '../providers/modelCapabilities.js'
 import { isZhipuFreeModel, ZHIPU_FREE_MODEL_BADGE } from '../providers/zhipuModels.js'
 import {
   contextOverrideKey,
@@ -496,8 +496,14 @@ export const COMMANDS: SlashCommand[] = [
   },
   {
     name: 'thinking',
-    description: '开关思维链(reasoning_content)的展示',
+    description: '开关推理展示，DeepSeek 和 GLM-5.2 同时切换模型思考',
     run: (ctx) => {
+      const caps = getModelCapabilities(getActiveProviderId(ctx.config), ctx.config.model)
+      if (caps.reasoning === 'deepseek' || caps.reasoning === 'glm-optional') {
+        const next = !ctx.config.showThinking || ctx.config.reasoningEffort === 'none'
+        ctx.applyConfig({ showThinking: next, ...(next && ctx.config.reasoningEffort === 'none' ? { reasoningEffort: 'high' as const } : {}) })
+        return { message: `模型思考与推理展示已${next ? '开启' : '关闭'}。` }
+      }
       const next = !ctx.config.showThinking
       ctx.applyConfig({ showThinking: next })
       return { message: `思维链展示已${next ? '开启' : '关闭'}。` }
@@ -538,18 +544,18 @@ export const COMMANDS: SlashCommand[] = [
   },
   {
     name: 'effort',
-    description: '查看或切换推理强度：low | medium | high | max（Thinking 模式下生效）',
+    description: `查看或切换推理强度（${REASONING_EFFORTS.join(' / ')}）`,
     aliases: ['reasoning-effort'],
     run: (ctx) => {
       const target = ctx.args.trim().toLowerCase()
       if (!target) {
         const cur = ctx.config.reasoningEffort
+        const provider = getActiveProviderId(ctx.config)
+        const caps = getModelCapabilities(provider, ctx.config.model)
         return {
           message:
-            `当前推理强度：${cur}\n` +
-            `可选：${REASONING_EFFORTS.join('、')}（例如 /effort max）\n` +
-            '说明：仅在 Thinking 模式启用时传给 API；/thinking 关闭时不发送 reasoning_effort。\n' +
-            `注意：DeepSeek 接受 low / high / max，medium 会归并为 high（当前将以 ${mapEffortToDeepSeek(cur)} 发送）；low 思维链最短、最省 token。`,
+            `推理偏好为 ${cur}。${describeEffort(provider, ctx.config.model, cur, ctx.config.showThinking)}。` +
+            (caps.efforts.length ? `\n支持的档位有 ${caps.efforts.join('、')}。` : ''),
         }
       }
       if (!isValidReasoningEffort(target)) {
@@ -557,12 +563,11 @@ export const COMMANDS: SlashCommand[] = [
           message: `无效的推理强度：${target}\n可用：${REASONING_EFFORTS.join('、')}`,
         }
       }
-      ctx.applyConfig({ reasoningEffort: target })
-      const note =
-        target === 'medium'
-          ? `（DeepSeek 将以 ${mapEffortToDeepSeek(target)} 发送）`
-          : ''
-      return { message: `已切换推理强度为 ${target}。${note}` }
+      const provider = getActiveProviderId(ctx.config)
+      const patch = effortPatch(getModelCapabilities(provider, ctx.config.model), target)
+      ctx.applyConfig(patch)
+      const note = describeEffort(provider, ctx.config.model, target, patch.showThinking ?? ctx.config.showThinking)
+      return { message: `已将推理偏好设为 ${target}。${note}。` }
     },
   },
   {
@@ -1157,18 +1162,14 @@ function getCommandArgSuggestions(
       }))
   }
 
-  // /effort：四级推理强度子选项（low / medium / high / max）。
+  // 只提示当前模型可直接发送的档位，仍允许手动设定全局偏好。
   if (cmdName === 'effort') {
-    return REASONING_EFFORTS.filter((e) => q === '' || e.startsWith(q)).map((e) => ({
+    const efforts = config ? getModelCapabilities(getActiveProviderId(config), config.model).efforts : REASONING_EFFORTS
+    const labels = { none: '关闭推理', low: '低强度，优先速度', medium: '中等强度',
+      high: '高强度（默认）', xhigh: '超高强度，适合复杂任务', max: '最高强度，用时和费用可能增加' }
+    return efforts.filter((e) => q === '' || e.startsWith(q)).map((e) => ({
       name: e,
-      description:
-        e === 'max'
-          ? '最高强度（复杂 agentic 任务）'
-          : e === 'high'
-            ? '高强度（默认，多数推理任务）'
-            : e === 'low'
-              ? '低强度（思维链最短，最省 token，适合简单改动）'
-              : `${e}（DeepSeek 归并为 ${mapEffortToDeepSeek(e)}）`,
+      description: labels[e],
       completion: `/effort ${e}`,
     }))
   }
@@ -1442,7 +1443,7 @@ function renderConfig(config: DCodeConfig): string {
     `  API Key：${masked}`,
     `  主题：${config.theme}`,
     `  思维链展示：${config.showThinking ? '开' : '关'}`,
-    `  推理强度：${config.reasoningEffort}（${def.supportsThinking ? 'Thinking 模式下生效' : '当前 Provider 不支持'}）`,
+    `  推理偏好：${config.reasoningEffort}，${describeEffort(def.id, config.model, config.reasoningEffort, config.showThinking)}`,
     `  思维链预算：${config.thinkingBudget !== undefined ? `${config.thinkingBudget} tokens` : '未设置'}`,
     `  Hooks：${config.hooksEnabled !== false ? '启用' : '禁用'}`,
     `  提示音效：${config.soundEnabled !== false ? '开' : '关'}（音量 ${config.soundVolume ?? MAX_SOUND_VOLUME}%）`,

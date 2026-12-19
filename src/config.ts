@@ -31,6 +31,7 @@ import {
   resolveProviderApiKey,
   resolveProviderBaseURL,
 } from './providers/registry.js'
+import { effortPatch, getModelCapabilities } from './providers/modelCapabilities.js'
 
 // UI 主题枚举：暗色 / 亮色。影响终端配色方案。
 export type ThemeName = 'dark' | 'light'
@@ -54,7 +55,7 @@ export interface DCodeConfig {
   theme: ThemeName
   // 是否默认展示推理模型的思维链（reasoning_content）。
   showThinking: boolean
-  // Thinking 模式下的推理强度（low / medium / high / max）；仅 thinking 启用时传给 API。
+  // 保存用户偏好，发请求时再按实际模型支持的档位映射。
   reasoningEffort: ReasoningEffort
   // 思维链 token 预算（thinking.budget_tokens）；可选，仅对支持该参数的 Provider 生效。
   // 未设置时不向 API 发送该字段；DeepSeek V4 无独立预算上限会忽略此值。
@@ -137,6 +138,11 @@ export function ensureConfigDir(): void {
  * @returns 合并后的完整配置对象。
  */
 export function loadConfig(): DCodeConfig {
+  return withEnvironment(readStoredConfig())
+}
+
+/** 持久化更新只以文件为基准，不能把进程里的临时密钥或端点写回文件。 */
+function readStoredConfig(): DCodeConfig {
   let fileConfig: Partial<DCodeConfig> = {}
   const path = getConfigPath()
   if (existsSync(path)) {
@@ -151,15 +157,20 @@ export function loadConfig(): DCodeConfig {
 
   // 合并顺序：默认值 < 文件配置 < 环境变量。环境变量优先级最高。
   const merged: DCodeConfig = { ...DEFAULT_CONFIG, ...fileConfig }
+  const id = getActiveProviderId(merged)
+  const definition = getProviderDefinition(id)
+  if (!fileConfig.model) merged.model = merged.providers?.[id]?.defaultModel ?? definition.defaultModel
+  if (!fileConfig.baseURL) merged.baseURL = merged.providers?.[id]?.baseURL ?? definition.defaultBaseURL
+  if (!isValidReasoningEffort(merged.reasoningEffort)) merged.reasoningEffort = DEFAULT_REASONING_EFFORT
+  merged.soundVolume = clampSoundVolume(merged.soundVolume)
+  return merged
+}
 
+function withEnvironment(stored: DCodeConfig): DCodeConfig {
+  const merged = { ...stored }
   // 环境变量覆盖：便于在不写入磁盘的情况下临时指定密钥/端点/模型。
   if (process.env[ENV_API_KEY]) merged.apiKey = process.env[ENV_API_KEY]
   if (process.env[ENV_MODEL]) merged.model = process.env[ENV_MODEL] as string
-  // 推理强度：仅接受四档合法值，非法值忽略以免写入坏配置。
-  const envEffort = process.env[ENV_REASONING_EFFORT]
-  if (envEffort && isValidReasoningEffort(envEffort)) {
-    merged.reasoningEffort = envEffort
-  }
   // 思维链 token 预算：仅接受区间内的整数，非法值忽略。
   const envBudget = process.env[ENV_THINKING_BUDGET]
   if (envBudget) {
@@ -176,18 +187,15 @@ export function loadConfig(): DCodeConfig {
       if (!process.env[ENV_MODEL]) merged.model = merged.providers?.[target]?.defaultModel ?? definition.defaultModel
     }
   }
-  if (!fileConfig.model && !process.env[ENV_MODEL]) {
-    const id = getActiveProviderId(merged)
-    merged.model = merged.providers?.[id]?.defaultModel ?? getProviderDefinition(id).defaultModel
+  // 先解析供应商与模型，再让显式强度覆盖旧的思考开关。
+  const envEffort = process.env[ENV_REASONING_EFFORT]
+  if (envEffort && isValidReasoningEffort(envEffort)) {
+    Object.assign(merged, effortPatch(getModelCapabilities(getActiveProviderId(merged), merged.model), envEffort))
   }
   // DeepSeek 专用变量不能污染其它供应商的最终地址。
   if (getActiveProviderId(merged) === 'deepseek' && process.env[ENV_BASE_URL]) {
     merged.baseURL = process.env[ENV_BASE_URL] as string
   }
-
-  // 夹紧提示音音量：旧配置可能无此字段（默认值已补），或被手动改成非法值（如 -5 / 500 / "abc"）。
-  // 统一规整到 0–100，避免把越界音量传给系统播放器。
-  merged.soundVolume = clampSoundVolume(merged.soundVolume)
 
   return merged
 }
@@ -226,7 +234,21 @@ export function saveConfig(config: DCodeConfig): void {
  * @returns 更新后的完整配置。
  */
 export function updateConfig(patch: Partial<DCodeConfig>): DCodeConfig {
-  const current = loadConfig()
+  const stored = readStoredConfig()
+  const runtime = withEnvironment(stored)
+  const disk = mergeConfig(stored, patch)
+  const active = getActiveProviderId(runtime)
+  if (patch.model && !patch.provider && active !== getActiveProviderId(stored)) {
+    // 通过环境变量临时切换供应商时，模型偏好仅属于该供应商。
+    disk.model = stored.model
+    disk.providers = { ...disk.providers, [active]: { ...disk.providers?.[active], defaultModel: patch.model } }
+  }
+  saveConfig(disk)
+  // 保持当前进程已加载的覆盖项，并让本次显式修改即时生效。
+  return mergeConfig(runtime, patch)
+}
+
+function mergeConfig(current: DCodeConfig, patch: Partial<DCodeConfig>): DCodeConfig {
   const next: DCodeConfig = { ...current, ...patch }
   // providers 按 Provider id 深合并，避免 /login 覆盖其它供应商已存 Key。
   if (patch.providers) {
@@ -243,7 +265,6 @@ export function updateConfig(patch: Partial<DCodeConfig>): DCodeConfig {
       ...patch.modelContextOverrides,
     }
   }
-  saveConfig(next)
   return next
 }
 

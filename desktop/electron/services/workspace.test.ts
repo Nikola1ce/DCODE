@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkspaceService, workspacePath } from './workspace.js'
+import { MAX_PREVIEW_IMAGE_BYTES, rasterSize } from '../../shared/raster.js'
 
 let root: string
 let service: WorkspaceService
@@ -12,6 +13,26 @@ beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'dcode-files-')); s
 afterEach(async () => { service.dispose(); await rm(root, { recursive: true, force: true }) })
 
 describe('工作区服务', () => {
+  it('并发补全共用扫描与忽略规则，精确文件名优先，新增文件会使缓存失效', async () => {
+    await mkdir(join(root, 'src'))
+    await writeFile(join(root, 'a-config.ts'), 'content')
+    await writeFile(join(root, 'src', 'config.ts'), 'content')
+    const list = vi.spyOn(service, 'list')
+    const changed = vi.fn()
+    service.startWatch(root, changed, () => {})
+    const [first, second] = await Promise.all([service.search(root, 'config.ts'), service.search(root, 'src\\con')])
+    expect(first.entries.map(entry => entry.path)).toEqual(['src/config.ts', 'a-config.ts'])
+    expect(second.entries.map(entry => entry.path)).toEqual(['src/config.ts'])
+    expect(list).toHaveBeenCalledTimes(2)
+    await service.search(root, 'config')
+    expect(list).toHaveBeenCalledTimes(2)
+    await writeFile(join(root, 'config.yaml'), 'ok')
+    await vi.waitFor(() => expect(changed).toHaveBeenCalled(), { timeout: 3000 })
+    expect((await service.search(root, 'config.yaml')).entries.map(entry => entry.path)).toEqual(['config.yaml'])
+    const nested = join(root, 'src')
+    service.startWatch(nested, changed, () => {})
+    expect((await service.search(nested, 'config')).entries.map(entry => entry.path)).toEqual(['config.ts'])
+  })
   it('按目录优先排序并复用 .gitignore/.dcodeignore；监听忽略文件变化后重新读取规则', async () => {
     await mkdir(join(root, 'src'))
     await mkdir(join(root, '.git'))
@@ -52,6 +73,35 @@ describe('工作区服务', () => {
     const large = await service.read(root, 'large.txt')
     expect(large).toMatchObject({ kind: 'text', truncated: true, size: 300_000 })
     if (large.kind === 'text') expect(large.text).toBe('你'.repeat(Math.floor(256 * 1024 / 3)))
+  })
+
+  it('预览仅接受受限尺寸、文件类型与签名一致的工作区位图', async () => {
+    const png = Buffer.from('89504e470d0a1a0a0000000d494844520000008000000040', 'hex')
+    await writeFile(join(root, '示例.PNG'), png)
+    await writeFile(join(root, '不是.jpg'), png)
+    await writeFile(join(root, '外部.svg'), '<svg>内容</svg>')
+    await writeFile(join(root, '大图.png'), Buffer.concat([png, Buffer.alloc(MAX_PREVIEW_IMAGE_BYTES)]))
+    const result = await service.read(root, '示例.PNG')
+    expect(result).toMatchObject({ kind: 'image', mime: 'image/png', size: png.length })
+    if (result.kind === 'image') expect(rasterSize(result.bytes, result.mime)).toEqual({ width: 128, height: 64 })
+    expect((await service.read(root, '不是.jpg')).kind).toBe('binary')
+    expect((await service.read(root, '大图.png')).kind).toBe('binary')
+    expect((await service.read(root, '外部.svg')).kind).toBe('text')
+    png.writeUInt32BE(10000, 16)
+    png.writeUInt32BE(10000, 20)
+    expect(rasterSize(png, 'image/png')).toBeUndefined()
+  })
+
+  it('处理 JPEG 段跳转、三种 WebP 头与截断的文件头', () => {
+    const jpeg = Buffer.from('ffd8ffe000040102ffc2000b080020004001000000', 'hex')
+    expect(rasterSize(jpeg, 'image/jpeg')).toEqual({ width: 64, height: 32 })
+    expect(rasterSize(jpeg.subarray(0, 18), 'image/jpeg')).toBeUndefined()
+    const riff = '524946461600000057454250'
+    for (const data of ['565038580a000000000000003f00001f0000', '565038200a0000000000009d012a40002000', '5650384c050000002f3fc00700']) {
+      const webp = Buffer.from(riff + data, 'hex')
+      expect(rasterSize(webp, 'image/webp')).toEqual({ width: 64, height: 32 })
+      expect(rasterSize(webp.subarray(0, 24), 'image/webp')).toBeUndefined()
+    }
   })
 
   it('监听合并刷新，dispose 取消待发事件并释放句柄', async () => {

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import type { ChatCompletionTool } from 'openai/resources/chat/completions'
 import type { DCodeConfig, PermissionMode } from '../config.js'
 import { calcCost } from '../deepseek/pricing.js'
+import { getModelPricingStatus } from '../providers/pricing.js'
 import type { LLMClient } from '../providers/types.js'
 import {
   getAvailableTools,
@@ -129,6 +130,7 @@ export class AgentRunner {
           model: this.opts.model,
           abortSignal: this.opts.abortSignal,
           reasoningEffort: this.opts.config.reasoningEffort,
+          thinking: this.opts.config.showThinking ? 'enabled' : 'disabled',
           thinkingBudget: this.opts.config.thinkingBudget,
           trace: {
             runId: this.runId,
@@ -158,7 +160,7 @@ export class AgentRunner {
             }
             finishReason = ev.finishReason
             const providerId = this.opts.client.getProviderId()
-            const costUsd = ev.usage
+            const costUsd = ev.usage && getModelPricingStatus(providerId, this.opts.model) !== 'unknown'
               ? calcCost(this.opts.model, ev.usage, providerId)
               : undefined
             yield this.event('llm_done', {
@@ -323,6 +325,7 @@ export class AgentRunner {
       role: 'assistant',
       content,
       reasoning: message?.reasoning || streamedReasoning || undefined,
+      reasoningProvider: this.opts.client.getProviderId(),
       timestamp: Date.now(),
       metadata: { source: 'model' },
     }
@@ -341,7 +344,7 @@ export class AgentRunner {
       this.opts.model,
       this.opts.config.modelContextOverrides,
     )
-    const usedTokens = estimateRequestTokens(messages, tools)
+    const usedTokens = estimateRequestTokens(messages, tools, this.opts.client.getProviderId(), this.opts.model)
     const threshold = getCompactThreshold(contextWindow)
     if (this.compactUnavailable || usedTokens <= threshold || !canCompactMessages(messages)) return
     const beforeCount = messages.length
@@ -356,6 +359,7 @@ export class AgentRunner {
       messages,
       this.opts.model,
       this.opts.abortSignal,
+      !!tools.length,
     )
     const applied = compacted !== messages
     if (applied) this.opts.setMessages(compacted)

@@ -166,10 +166,12 @@ describe('getSlashSuggestions', () => {
     expect(completions).not.toContain('/add-dir list')
   })
 
-  it('/effort 完整匹配展示四级强度子选项', () => {
+  it('/effort 完整匹配展示六级强度子选项', () => {
     const items = getSlashSuggestions('/effort')
     const completions = items.map((i) => i.completion)
     expect(completions).toContain('/effort low')
+    expect(completions).toContain('/effort none')
+    expect(completions).toContain('/effort xhigh')
     expect(completions).toContain('/effort medium')
     expect(completions).toContain('/effort high')
     expect(completions).toContain('/effort max')

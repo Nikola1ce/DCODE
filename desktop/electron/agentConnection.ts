@@ -5,6 +5,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import type { ClientMessage } from '../../src/ide/protocol.js'
+import type { InteractionReply } from '../shared/interaction.js'
+import { INTERACTION_TOOLS, interactionResult, parseReply } from './interactions.js'
 import type {
   FollowUp, ConnectionPhase, ConnectionSnapshot, DesktopEvent, PermissionCard, PermissionChoice,
 } from '../shared/api.js'
@@ -81,6 +83,7 @@ export class AgentConnection {
   private timers: Partial<Record<Timer, ReturnType<typeof setTimeout>>> = {}
   private generation = 0
   private recoveryAttempts = 0
+  private planOnly?: true
   private stderrTail = Buffer.alloc(0)
   private stderrTruncated = false
   private readonly spawn: SpawnCore
@@ -101,6 +104,7 @@ export class AgentConnection {
   getSnapshot(): ConnectionSnapshot {
     return {
       ...this.state, capabilities: [...this.state.capabilities],
+      ...(this.state.interaction && { interaction: structuredClone(this.state.interaction) }),
       error: this.state.error && { ...this.state.error },
       compatibilityWarning: this.state.compatibilityWarning && { ...this.state.compatibilityWarning },
       permissions: [...this.permissions.values()].map((card) => ({ ...card, request: { ...card.request } })),
@@ -164,7 +168,7 @@ export class AgentConnection {
     return wait.promise
   }
 
-  sendPrompt(text: string, followUp?: FollowUp, image?: string): { requestId: string } {
+  sendPrompt(text: string, followUp?: FollowUp, image?: string, planOnly?: true): { requestId: string } {
     if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_PROMPT_BYTES) {
       throw new DesktopFault('INVALID_ARGUMENT', '请输入非空消息，UTF-8 长度不得超过 64 KiB。')
     }
@@ -193,13 +197,15 @@ export class AgentConnection {
       throw new DesktopFault('API_KEY_REQUIRED', '内核尚未配置 API Key，请先通过命令行 /login 配置后重新连接。')
     }
     if (image && !this.state.capabilities.includes('imageInput')) throw new DesktopFault('UNSUPPORTED_CAPABILITY', '当前模型未启用图像输入。')
+    if (planOnly && !this.state.capabilities.includes('planOnly')) throw new DesktopFault('UNSUPPORTED_CAPABILITY', '当前内核不支持只读规划。消息未发送。')
+    this.planOnly = planOnly
     const requestId = randomUUID()
     this.clearTimer('idle')
     this.state.activeRequestId = requestId
     this.phase('running')
-    this.emit({ type: 'turn_started', requestId, text })
+    this.emit({ type: 'turn_started', requestId, text, ...(planOnly ? { planOnly } : {}) })
     try {
-      this.write({ type: 'prompt', requestId, text, ...(image ? { image } : {}) })
+      this.write({ type: 'prompt', requestId, text, ...(image ? { image } : {}), ...(planOnly ? { planOnly } : {}) })
     } catch (error) {
       this.fail(error as DesktopFault)
       throw error
@@ -213,6 +219,7 @@ export class AgentConnection {
     const wait = deferred<void>()
     this.cancelWait = wait
     this.permissions.clear()
+    delete this.state.interaction
     this.phase('cancelling')
     this.setTimer('cancel', this.options.cancelTimeoutMs ?? 5000, () => {
       this.fail(new DesktopFault('CANCEL_TIMEOUT', '内核未及时确认停止，已强制终止进程；不会重发本轮消息。'))
@@ -225,9 +232,27 @@ export class AgentConnection {
     return wait.promise
   }
 
+  respondInteraction(hostCallId: string, value: InteractionReply): void {
+    const card = this.state.interaction
+    if (!card || card.hostCallId !== hostCallId || card.requestId !== this.state.activeRequestId || this.state.phase !== 'running') {
+      throw new DesktopFault('CONFLICT', '这条问题或计划已失效，请查看最新的对话。')
+    }
+    const reply = parseReply(value)
+    const result = interactionResult(card, reply)
+    delete this.state.interaction
+    try {
+      this.write({ type: 'host_tool_result', hostCallId, result })
+      this.emit({ type: 'interaction_answered', card, reply })
+      this.publish()
+    } catch (error) {
+      this.fail(error as DesktopFault)
+      throw error
+    }
+  }
+
   respondPermission(permissionId: string, decision: PermissionChoice): void {
     if (decision !== 'allow_once' && decision !== 'deny') {
-      throw new DesktopFault('INVALID_ARGUMENT', '桌面骨架仅支持允许一次或拒绝。')
+      throw new DesktopFault('INVALID_ARGUMENT', '桌面端仅支持允许一次或拒绝。')
     }
     const card = this.permissions.get(permissionId)
     if (!card || card.requestId !== this.state.activeRequestId || this.state.phase !== 'running') {
@@ -368,7 +393,12 @@ export class AgentConnection {
         ...this.state, memorySources: msg.memorySources, model: msg.model, provider: msg.provider, sessionId: msg.sessionId,
         protocolVersion: msg.protocolVersion, permissionMode: msg.permissionMode, hasApiKey: msg.hasApiKey,
         capabilities: msg.protocolVersion === 5 ? msg.capabilities : [],
+        contextUsage: msg.protocolVersion === 5 ? msg.contextUsage : undefined,
+        reasoningEffort: msg.protocolVersion === 5 ? msg.reasoningEffort : undefined,
         compatibilityWarning: compatibilityWarning(msg.protocolVersion),
+      }
+      if (this.state.capabilities.includes('hostTools')) {
+        this.write({ type: 'register_host_tools', requestId: randomUUID(), tools: INTERACTION_TOOLS })
       }
       // --ide-server 默认 acceptEdits；先 --plan，再等待 default 的 status 确认，避免审批旁路。
       this.write({ type: 'set_permission_mode', mode: 'default' })
@@ -384,6 +414,13 @@ export class AgentConnection {
         throw new DesktopFault('UNSAFE_PERMISSION_MODE', '内核未确认逐次审批模式，拒绝继续执行。')
       }
       this.state.memorySources = msg.memorySources ?? this.state.memorySources
+      if (this.state.protocolVersion === 5) {
+        const changed = this.state.model !== msg.model || this.state.provider !== msg.provider
+        if (msg.capabilities) this.state.capabilities = msg.capabilities
+        else if (changed) this.state.capabilities = this.state.capabilities.filter(name => name !== 'imageInput')
+        if (changed || msg.contextUsage) this.state.contextUsage = msg.contextUsage
+        if (changed || msg.reasoningEffort) this.state.reasoningEffort = msg.reasoningEffort
+      }
       this.state.model = msg.model
       this.state.provider = msg.provider
       this.state.permissionMode = msg.permissionMode
@@ -399,8 +436,27 @@ export class AgentConnection {
       return
     }
     if (!context.secured) throw new DesktopFault('INVALID_MESSAGE', '内核在握手完成前发送回合消息。')
+    if (msg.type === 'host_tool_cancel') {
+      if (this.state.interaction?.hostCallId === msg.hostCallId) {
+        delete this.state.interaction
+        this.publish()
+      }
+      return
+    }
     // 忽略旧回合的迟到消息；权限永远绑定当前回合和原始 permissionId。
     if (msg.requestId !== this.state.activeRequestId) return
+    if (msg.type === 'host_tool_call') {
+      if (this.state.interaction?.hostCallId === msg.hostCallId) return
+      if (!msg.card || this.state.phase !== 'running' || !this.state.capabilities.includes('hostTools') || this.state.interaction) {
+        this.write({ type: 'host_tool_result', hostCallId: msg.hostCallId, result: {
+          isError: true, llmContent: '交互请求无效或当前无法提问，请检查工具声明及参数，必要时直接用文字说明。',
+        } })
+        return
+      }
+      this.state.interaction = msg.card
+      this.publish()
+      return
+    }
     if (msg.type === 'permission_request') {
       if (this.state.phase === 'cancelling') {
         this.write({ type: 'permission_response', permissionId: msg.permissionId, decision: 'deny' })
@@ -428,6 +484,7 @@ export class AgentConnection {
     if (msg.type === 'turn_done' || msg.type === 'turn_error') {
       this.state.activeRequestId = null
       this.permissions.clear()
+      delete this.state.interaction
       this.clearTimer('cancel')
       this.cancelWait?.resolve()
       this.cancelWait = null
@@ -436,7 +493,7 @@ export class AgentConnection {
       if (next) delete this.state.followUp
       else if (follow) this.state.followUp = { ...follow, mode: 'unsent' }
       this.phase('ready')
-      if (next) this.sendPrompt(follow.text)
+      if (next) this.sendPrompt(follow.text, undefined, undefined, this.planOnly)
       else this.scheduleIdle()
     }
   }
@@ -529,6 +586,7 @@ export class AgentConnection {
     }
     this.state.activeRequestId = null
     this.permissions.clear()
+    delete this.state.interaction
   }
 
   private scheduleIdle(): void {

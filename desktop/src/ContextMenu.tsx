@@ -1,11 +1,11 @@
-// 源代码管理上下文菜单，支持屏幕边缘定位、方向键、Esc 与焦点恢复。
+// 上下文菜单，支持屏幕边缘定位、方向键、Esc 与焦点恢复。
 // 制作人：Moriarty_Dox
 import { useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 export interface MenuAction { label: string; disabled?: boolean; danger?: boolean; run(): void }
 export interface MenuPosition { x: number; y: number; items: MenuAction[] }
-export function ContextMenu({ menu, close }: { menu: MenuPosition; close(): void }) {
+export function ContextMenu({ menu, close, label = '源代码管理操作' }: { menu: MenuPosition; close(): void; label?: string }) {
   const element = useRef<HTMLDivElement>(null)
   const origin = useRef(document.activeElement as HTMLElement | null)
   const [position, setPosition] = useState({ x: menu.x, y: menu.y })
@@ -25,7 +25,7 @@ export function ContextMenu({ menu, close }: { menu: MenuPosition; close(): void
       if (origin.current?.isConnected) origin.current.focus()
     }
   }, [menu.x, menu.y])
-  return createPortal(<div ref={element} tabIndex={-1} className="scm-context-menu" role="menu" aria-label="源代码管理操作" style={{ left: position.x, top: position.y }}
+  return createPortal(<div ref={element} tabIndex={-1} className="scm-context-menu" role="menu" aria-label={label} style={{ left: position.x, top: position.y }}
     onContextMenu={event => { event.preventDefault(); event.stopPropagation() }} onKeyDown={event => {
       event.stopPropagation()
       if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); close(); return }

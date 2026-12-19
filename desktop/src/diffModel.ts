@@ -1,8 +1,21 @@
 // 统一差异行号与提交拓扑布局，仅处理展示数据。
 // 制作人：Moriarty_Dox
-import type { GitCommit } from '../shared/services.js'
+import type { CheckpointFileDiff, GitCommit } from '../shared/services.js'
 
 export interface DiffRow { kind: 'add' | 'remove' | 'context' | 'meta'; text: string; file?: string; oldLine?: number; newLine?: number }
+// 检查点的 preview 已包含终端行号。直接消费结构化行，避免将行号、缩进误当成补丁前缀。
+export function checkpointRows(hunks: CheckpointFileDiff['hunks'], file: string): DiffRow[] {
+  const rows: DiffRow[] = []
+  for (const hunk of hunks) {
+    rows.push({ kind: 'meta', text: `@@ -${hunk.oldStart},${hunk.oldCount} +${hunk.newStart},${hunk.newCount} @@` })
+    for (const line of hunk.lines) {
+      const kind = ({ del: 'remove', add: 'add', ctx: 'context', hunk: 'meta' } as const)[line.type]
+      rows.push({ kind, file, text: line.text, oldLine: line.oldLine ?? undefined, newLine: line.newLine ?? undefined })
+    }
+  }
+  return rows
+}
+
 export function diffRows(text: string): DiffRow[] {
   let oldLine = 0
   let newLine = 0

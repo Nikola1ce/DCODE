@@ -9,6 +9,19 @@ export async function unwrap<T>(request: Promise<Result<T>>): Promise<T> {
   return result.value
 }
 
+// 切换模型或工作区时，握手状态可能比主进程释放独占操作更早到达。
+// 只重试明确返回 BUSY 的读取请求，写操作和模型消息不可重放。
+export async function readWhenReady<T>(request: () => Promise<T>, active: () => boolean): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return await request() }
+    catch (reason) {
+      if (!active() || attempt >= 5 || (reason as { code?: string } | null)?.code !== 'BUSY') throw reason
+      await new Promise(resolve => setTimeout(resolve, attempt ? 300 : 80))
+      if (!active()) throw reason
+    }
+  }
+}
+
 export function useResource<T>(key: string, load: () => Promise<T>) {
   const loader = useRef(load)
   loader.current = load
@@ -23,16 +36,7 @@ export function useResource<T>(key: string, load: () => Promise<T>) {
     setLoading(true)
     setError('')
     const request = loader.current
-    const load = async (): Promise<T> => {
-      for (let attempt = 0; ; attempt++) {
-        try { return await request() }
-        catch (reason) {
-          if (!active || attempt >= 5 || (reason as { code?: string } | null)?.code !== 'BUSY') throw reason
-          await new Promise((resolve) => setTimeout(resolve, 300))
-        }
-      }
-    }
-    void load().then((next) => {
+    void readWhenReady(request, () => active).then((next) => {
       if (active) { setValue(next); setResolvedKey(key) }
     }).catch((reason: unknown) => {
       if (active) setError(reason instanceof Error ? reason.message : '无法读取数据，请重试。')

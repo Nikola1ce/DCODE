@@ -1,0 +1,46 @@
+/* 输入框弹层按桌面可用空间定位，列表内部滚动，底部操作常驻。制作人：Moriarty_Dox */
+.model-picker, .prompt-choices {
+  position: fixed; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 14px;
+  background: var(--surface); color: var(--text); box-shadow: var(--shadow); overflow: hidden;
+  max-width: calc(100vw - 24px); animation: fade-in .1s var(--ease);
+}
+.model-picker { width: 310px; inset: auto; }
+.model-picker.picker-model { width: 390px; }
+.model-picker::backdrop { background: transparent; }
+.picker-inner { display: flex; flex-direction: column; max-height: inherit; }
+.picker-search, .picker-inner > h2 { padding: 12px 16px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--border-soft); white-space: nowrap; }
+.picker-search { color: var(--muted); }
+.picker-inner > h2 span { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: auto; }
+.picker-search input { border: none; background: transparent; padding: 0; color: var(--text); outline: 0; }
+.picker-search kbd { color: var(--subtle); font-size: 10px; }
+.picker-list, .prompt-choices [role="listbox"] { overflow-y: auto; overscroll-behavior: contain; padding: 5px; min-height: 0; }
+.picker-list { max-height: 350px; }
+.picker-list button, .prompt-choices button {
+  background: transparent; border: none; gap: 10px; padding: 9px 11px;
+  width: 100%; text-align: left; justify-content: flex-start; transition: background .1s;
+}
+.picker-list button[aria-selected="true"], .prompt-choices button[aria-selected="true"] { background: var(--hover); }
+.picker-list button:focus-visible { outline: none; }
+.picker-list [aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.picker-option { flex: 1; min-width: 0; }
+.picker-line { display: flex; gap: 7px; align-items: center; }
+.picker-line strong { font-weight: 600; }
+.picker-line small, .picker-line > span { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.picker-list button > .icon { color: var(--accent); stroke-width: 2.5; }
+.picker-note { display: block; font-size: 11px; line-height: 1.5; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
+.picker-note:empty { display: none; }
+.picker-bottom { display: flex; align-items: center; justify-content: space-between; gap: 6px; border-top: 1px solid var(--border-soft); padding: 6px 16px 6px 6px; font-size: 11px; color: var(--muted); }
+.picker-bottom button { background: transparent; font-size: 12px; color: var(--text); border: 0; padding: 6px 9px; }
+.context-detail { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-size: 11px; color: var(--muted); padding: 10px 16px; border-bottom: 1px solid var(--border-soft); }
+.context-detail strong { color: var(--text); font-size: 13px; margin-right: auto; }
+.context-detail progress { width: 100%; height: 10px; accent-color: var(--accent); margin: 2px 0; }
+.context-detail p { margin: 0; line-height: 1.55; }
+.picker-empty, .prompt-choices p { margin: 0; padding: 9px 16px; color: var(--muted); font-size: 12px; }
+.prompt-choices { z-index: 20; display: flex; flex-direction: column; }
+.completion-header { display: flex; align-items: center; justify-content: space-between; padding: 9px 15px; font-size: 12px; border-bottom: 1px solid var(--border-soft); }
+.completion-header span, .prompt-choices button span { font-size: 11px; color: var(--muted); }
+.prompt-choices button { padding-block: 8px; }
+.prompt-choices button strong { font-weight: 500; flex-shrink: 1; max-width: 74%; }
+.prompt-choices button span { flex-shrink: 2; }
+.prompt-choices button svg { color: var(--muted); }
+@media (prefers-reduced-motion: reduce) { .model-picker, .prompt-choices { animation: none; } }

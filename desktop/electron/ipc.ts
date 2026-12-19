@@ -9,8 +9,9 @@ import type { IpcRequest } from './windowSecurity.js'
 import type { DesktopServices } from './services/index.js'
 import { boolean, invalid, record, relativePath, sessionId } from './services/validation.js'
 import { preferencePatch, presentationPatch } from './services/settings.js'
-import { modelSettingsInput } from './services/configuration.js'
+import { modelSelection, modelSettingsInput } from './services/configuration.js'
 import { gitBranchInput, gitRemoteInput } from './services/gitInput.js'
+import { parseReply } from './interactions.js'
 
 export type IpcHandler = (event: IpcRequest, ...args: unknown[]) => Promise<Result<unknown>>
 export interface IpcRouter {
@@ -18,7 +19,7 @@ export interface IpcRouter {
   removeHandler(channel: string): void
 }
 export type IpcController = Pick<DesktopController,
-  'getSnapshot' | 'chooseWorkspace' | 'reconnect' | 'sendPrompt' | 'cancelTurn' | 'respondPermission'
+  'getSnapshot' | 'chooseWorkspace' | 'reconnect' | 'sendPrompt' | 'cancelTurn' | 'respondPermission' | 'respondInteraction'
 >
 
 function searchText(value: unknown): string {
@@ -38,8 +39,9 @@ export function installIpcRoutes(router: IpcRouter, controller: IpcController,
     [CHANNELS.reconnect]: (...args) => { count(args, 0); return controller.reconnect() },
     [CHANNELS.cancel]: (...args) => { count(args, 0); return controller.cancelTurn() },
     [CHANNELS.prompt]: (...args) => {
-      if (args.length < 1 || args.length > 3) invalid()
-      const [text, follow, image] = args
+      if (args.length < 1 || args.length > 4) invalid()
+      const [text, follow, image, planOnly] = args
+      if (args.length === 4 && (planOnly !== true || follow !== null)) invalid()
       if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_PROMPT_BYTES) {
         throw new DesktopFault('INVALID_ARGUMENT', '消息必须为非空字符串，UTF-8 长度上限 64 KiB。')
       }
@@ -49,11 +51,16 @@ export function installIpcRoutes(router: IpcRouter, controller: IpcController,
           || !/^[a-zA-Z0-9_-]{1,128}$/.test(follow.requestId) || image !== undefined) invalid()
         return controller.sendPrompt(text, { mode: follow.mode, requestId: follow.requestId })
       }
-      if (args.length === 3 && follow === null && typeof image === 'string' && image.length <= 720000 && /^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(image)) {
-        return controller.sendPrompt(text, undefined, image)
+      if (planOnly === true && image === null) return controller.sendPrompt(text, undefined, undefined, true)
+      if (args.length >= 3 && follow === null && typeof image === 'string' && image.length <= 720000 && /^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(image)) {
+        return controller.sendPrompt(text, undefined, image, planOnly === true ? true : undefined)
       }
       if (args.length !== 1) invalid()
       return controller.sendPrompt(text)
+    },
+    [CHANNELS.interaction]: (...args) => {
+      count(args, 2)
+      return controller.respondInteraction(sessionId(args[0]), parseReply(args[1]))
     },
     [CHANNELS.permission]: (...args) => {
       count(args, 2)
@@ -69,6 +76,7 @@ export function installIpcRoutes(router: IpcRouter, controller: IpcController,
     [CHANNELS.getModelSettings]: (...args: unknown[]) => { count(args, 0); return services.getModelSettings() },
     [CHANNELS.validateModelSettings]: (...args: unknown[]) => { count(args, 1); return services.validateModelSettings(modelSettingsInput(args[0])) },
     [CHANNELS.saveModelSettings]: (...args: unknown[]) => { count(args, 1); return services.saveModelSettings(modelSettingsInput(args[0])) },
+    [CHANNELS.selectModel]: (...args: unknown[]) => { count(args, 1); return services.selectModel(modelSelection(args[0])) },
     [CHANNELS.searchFiles]: (...args: unknown[]) => {
       count(args, 1)
       if (typeof args[0] !== 'string' || args[0].length > 200 || /[\x00-\x1f]/.test(args[0])) invalid()
@@ -78,6 +86,7 @@ export function installIpcRoutes(router: IpcRouter, controller: IpcController,
     [CHANNELS.openRecentWorkspace]: (...args: unknown[]) => { count(args, 1); return services.openRecentWorkspace(sessionId(args[0])) },
     [CHANNELS.listFiles]: (...args: unknown[]) => { count(args, 1); return services.listFiles(relativePath(args[0], true)) },
     [CHANNELS.readFile]: (...args: unknown[]) => { count(args, 1); return services.readFile(relativePath(args[0])) },
+    [CHANNELS.revealFile]: (...args: unknown[]) => { count(args, 1); return services.revealFile(relativePath(args[0])) },
     [CHANNELS.watchWorkspace]: (...args: unknown[]) => { count(args, 1); return services.watchWorkspace(boolean(args[0])) },
     [CHANNELS.terminal]: (...args: unknown[]) => {
       count(args, 1)
@@ -123,12 +132,23 @@ export function installIpcRoutes(router: IpcRouter, controller: IpcController,
       return services.gitCommit(message, revision)
     },
     [CHANNELS.forkSession]: (...args: unknown[]) => { count(args, 2); return services.forkSession(sessionId(args[0]), sessionId(args[1])) },
-    [CHANNELS.getSessionHistory]: (...args: unknown[]) => { if (args.length === 2) {
-      const cursor = record(args[1], ['direction', 'id', 'offset'])
-      if ((cursor.direction !== 'before' && cursor.direction !== 'after') || !Number.isSafeInteger(cursor.offset) || Number(cursor.offset) < 0 || Number(cursor.offset) > 32 * 1024 * 1024) invalid()
-      return services.getSessionHistory(sessionId(args[0]), { direction: cursor.direction, id: sessionId(cursor.id), offset: Number(cursor.offset) })
-    }
-    if (args.length === 3) return services.getSessionHistory(sessionId(args[0]), sessionId(args[1]), searchText(args[2])); count(args, 1); return services.getSessionHistory(sessionId(args[0])) },
+    [CHANNELS.getSessionHistory]: (...args: unknown[]) => {
+      if (args.length === 2) {
+        const cursor = record(args[1], ['direction', 'id', 'offset'])
+        if ((cursor.direction !== 'before' && cursor.direction !== 'after') || !Number.isSafeInteger(cursor.offset) || Number(cursor.offset) < 0 || Number(cursor.offset) > 32 * 1024 * 1024) invalid()
+        return services.getSessionHistory(sessionId(args[0]), { direction: cursor.direction, id: sessionId(cursor.id), offset: Number(cursor.offset) })
+      }
+      if (args.length === 3) {
+        const query = searchText(args[2])
+        if (typeof args[1] === 'number') {
+          if (!Number.isSafeInteger(args[1]) || args[1] < 0 || args[1] >= 2000 || !query.trim()) invalid()
+          return services.getSessionHistory(sessionId(args[0]), args[1], query)
+        }
+        return services.getSessionHistory(sessionId(args[0]), sessionId(args[1]), query)
+      }
+      count(args, 1)
+      return services.getSessionHistory(sessionId(args[0]))
+    },
     [CHANNELS.openSession]: (...args: unknown[]) => { count(args, 1); return services.openSession(args[0] === null ? null : sessionId(args[0])) },
     [CHANNELS.listSessions]: (...args: unknown[]) => { if (args.length === 2) return services.listSessions(boolean(args[0]), searchText(args[1])); count(args, 1); return services.listSessions(boolean(args[0])) },
     [CHANNELS.updateSession]: (...args: unknown[]) => { count(args, 2); return services.updateSession(sessionId(args[0]), presentationPatch(args[1])) },

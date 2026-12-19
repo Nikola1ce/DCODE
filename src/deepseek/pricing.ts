@@ -20,7 +20,11 @@ export interface DeepSeekUsage {
   // DeepSeek 扩展：未命中缓存的输入 token 数。
   prompt_cache_miss_tokens?: number
   // OpenAI Chat Completions 的缓存用量字段。
-  prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number }
+  prompt_tokens_details?: {
+    cached_tokens?: number
+    cache_write_tokens?: number
+    cache_write_tokens_details?: { ttl_30m_tokens?: number; ttl_12h_tokens?: number }
+  }
   prompt_cache_write_tokens?: number
 }
 

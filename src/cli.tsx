@@ -18,6 +18,7 @@ import {
   TAGLINE,
   BIN_NAMES,
   LEGACY_MODELS,
+  ENV_REASONING_EFFORT,
   REASONING_EFFORTS,
   isValidReasoningEffort,
   parseThinkingBudget,
@@ -32,6 +33,7 @@ import {
   getSuggestedModelsForProvider,
   isModelAllowedForProvider,
 } from './providers/registry.js'
+import { effortPatch, getModelCapabilities } from './providers/modelCapabilities.js'
 import { Agent } from './core/agent.js'
 import {
   SessionRecorder,
@@ -70,7 +72,7 @@ interface CliOptions {
   ideServer?: boolean
   // 无头模式：显式自动批准所有权限请求（默认拒绝，需 -y/--yes）。
   autoApprove?: boolean
-  // 推理强度覆盖（low / medium / high / max）。
+  // 推理强度覆盖。
   reasoningEffort?: ReasoningEffort
   // 思维链 token 预算覆盖（thinking.budget_tokens）；原始字符串，main 中再校验。
   thinkingBudget?: string
@@ -198,7 +200,7 @@ function printHelp(): void {
     '      --auto                  以自动接受编辑模式启动',
     '      --bypass                跳过所有权限确认（危险，同 --dangerously-skip-permissions）',
     '      --dangerously-skip-permissions  跳过所有权限确认（危险）',
-    '      --reasoning-effort <low|medium|high|max>  推理强度（Thinking 模式下生效；DeepSeek 将 medium 归并为 high）',
+    `      --reasoning-effort <${REASONING_EFFORTS.join('|')}>  推理偏好（按模型能力映射）`,
     '      --thinking-budget <整数>  思维链 token 预算（如 16000；仅支持该参数的 Provider 生效）',
     '      --ide-server            IDE 集成：以 NDJSON over stdio 与 VSCode 扩展通信（一般由扩展自动启动）',
     '  -v, --version               显示版本',
@@ -217,7 +219,7 @@ function printHelp(): void {
     '  DEEPSEEK_API_KEY    DeepSeek API 密钥',
     '  DEEPSEEK_BASE_URL   API 端点（默认 https://api.deepseek.com）',
     '  DCODE_MODEL         默认模型',
-    '  DCODE_REASONING_EFFORT  推理强度 low | medium | high | max',
+    `  DCODE_REASONING_EFFORT  推理强度 ${REASONING_EFFORTS.join(' | ')}`,
     '  DCODE_THINKING_BUDGET   思维链 token 预算（整数）',
   ]
   process.stdout.write(lines.join('\n') + '\n')
@@ -313,15 +315,17 @@ async function main(): Promise<void> {
     config.model = opts.model
   }
 
-  // 命令行覆盖：推理强度。
-  if (opts.reasoningEffort) {
-    if (!isValidReasoningEffort(opts.reasoningEffort)) {
+  // --model 也可能改变可选思考开关，必须按最终模型重新应用显式强度。
+  const envEffort = process.env[ENV_REASONING_EFFORT]
+  const effort = opts.reasoningEffort ?? (opts.model && envEffort && isValidReasoningEffort(envEffort) ? envEffort : undefined)
+  if (effort) {
+    if (!isValidReasoningEffort(effort)) {
       process.stderr.write(
         `无效的推理强度：${opts.reasoningEffort}\n可用：${REASONING_EFFORTS.join('、')}\n`,
       )
       process.exit(1)
     }
-    config.reasoningEffort = opts.reasoningEffort
+    Object.assign(config, effortPatch(getModelCapabilities(getActiveProviderId(config), config.model), effort))
   }
 
   // 命令行覆盖：思维链 token 预算。

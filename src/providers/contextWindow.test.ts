@@ -38,7 +38,8 @@ describe('providers/contextWindow', () => {
     expect(getModelContextWindow('openai', 'gpt-5.5')).toBe(1_050_000)
     expect(getModelContextWindow('openai', 'gpt-5.5-pro')).toBe(1_050_000)
     expect(getModelContextWindow('openai', 'gpt-5.4')).toBe(1_050_000)
-    expect(getModelContextWindow('openai', 'gpt-5.4-mini')).toBe(1_050_000)
+    expect(getModelContextWindow('openai', 'gpt-5.4-mini')).toBe(400_000)
+    expect(getModelContextWindow('openai', 'gpt-5.4-nano')).toBe(400_000)
     // gpt-5.3-codex / 5.2 / 5.1 / 5 系列仍为 400K。
     expect(getModelContextWindow('openai', 'gpt-5.2')).toBe(400_000)
     expect(getModelContextWindow('openai', 'gpt-5.1')).toBe(400_000)

@@ -37,6 +37,7 @@ class FakeAgent {
   getModel() {
     return this.model
   }
+  getContextTokens() { return 1234 }
   getProviderId() {
     return 'custom' as const
   }

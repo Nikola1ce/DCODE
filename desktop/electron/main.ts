@@ -16,9 +16,10 @@ import { DesktopServices } from './services/index.js'
 import { DEFAULT_PREFERENCES, SettingsService } from './services/settings.js'
 import { DesktopLifecycle } from './desktopLifecycle.js'
 import {
-  CONTENT_SECURITY_POLICY, SECURE_WEB_PREFERENCES, isAllowedAssetUrl, isTrustedInvocation, isClipboardWriteAllowed,
+  SECURE_WEB_PREFERENCES, isTrustedInvocation, isClipboardWriteAllowed,
 } from './windowSecurity.js'
 
+import { applyRendererPolicy } from './rendererPolicy.js'
 import { ConfigurationService } from './services/configuration.js'
 
 interface Workbench {
@@ -62,21 +63,7 @@ function refreshTray() {
   ]))
 }
 
-function createTrayIcon() {
-  // 32 像素品牌字母图标，使用原生位图确保 Windows 托盘可直接加载。
-  const bitmap = Buffer.alloc(32 * 32 * 4)
-  for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
-    const letter = (x >= 9 && x <= 12 && y >= 7 && y <= 24)
-      || (x >= 12 && x <= 20 && (y >= 7 && y <= 10 || y >= 21 && y <= 24))
-      || (x >= 20 && x <= 23 && y >= 10 && y <= 21)
-    const offset = (y * 32 + x) * 4
-    bitmap[offset] = letter ? 255 : 130
-    bitmap[offset + 1] = letter ? 255 : 77
-    bitmap[offset + 2] = letter ? 255 : 35
-    bitmap[offset + 3] = 255
-  }
-  return nativeImage.createFromBitmap(bitmap, { width: 32, height: 32 })
-}
+const appIcon = nativeImage.createFromPath(join(__dirname, 'icon.png'))
 
 async function openWorkbench(initialDirectory?: string): Promise<void> {
   let preferences = await settings.get().catch(() => DEFAULT_PREFERENCES)
@@ -84,9 +71,9 @@ async function openWorkbench(initialDirectory?: string): Promise<void> {
   const authority = new WorkspaceAuthority(undefined, grants)
   nativeTheme.themeSource = preferences.theme
   const mainWindow = new BrowserWindow({
-    title: 'DCODE Desktop', width: 1200, height: 820, minWidth: 780, minHeight: 600,
-    show: false, backgroundColor: nativeTheme.shouldUseDarkColors ? '#15171d' : '#fcfcfe', autoHideMenuBar: true,
-    ...(process.platform === 'win32' ? { titleBarStyle: 'hidden' as const, titleBarOverlay: { color: nativeTheme.shouldUseDarkColors ? '#111318' : '#f3f4f8', symbolColor: nativeTheme.shouldUseDarkColors ? '#969faf' : '#636d80', height: 48 } } : {}),
+    title: 'DCODE Desktop', icon: appIcon, width: 1200, height: 820, minWidth: 780, minHeight: 600,
+    show: false, backgroundColor: nativeTheme.shouldUseDarkColors ? '#1d1f23' : '#ffffff', autoHideMenuBar: true,
+    ...(process.platform === 'win32' ? { titleBarStyle: 'hidden' as const, titleBarOverlay: { color: nativeTheme.shouldUseDarkColors ? '#17191c' : '#f6f7f8', symbolColor: nativeTheme.shouldUseDarkColors ? '#a6adb8' : '#606873', height: 48 } } : {}),
     webPreferences: {
       ...SECURE_WEB_PREFERENCES,
       preload: join(__dirname, 'preload.cjs'),
@@ -137,6 +124,7 @@ async function openWorkbench(initialDirectory?: string): Promise<void> {
       return result.response === 1
     },
     trash: (path) => shell.trashItem(path),
+    reveal: (path) => shell.showItemInFolder(path),
   }, publish, configuration, {
     directory: join(app.getPath('userData'), 'worktrees'),
     async open(path) {
@@ -169,7 +157,7 @@ async function openWorkbench(initialDirectory?: string): Promise<void> {
     notify: (title, body) => {
       mainWindow?.flashFrame(true)
       if (!Notification.isSupported()) return
-      const notification = new Notification({ title, body, silent: false })
+      const notification = new Notification({ title, body, icon: appIcon, silent: false })
       notifications.add(notification)
       notification.on('click', () => showWindow(mainWindow))
       notification.on('close', () => notifications.delete(notification))
@@ -182,8 +170,8 @@ async function openWorkbench(initialDirectory?: string): Promise<void> {
   const syncChrome = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return
     const dark = nativeTheme.shouldUseDarkColors
-    mainWindow.setBackgroundColor(dark ? '#15171d' : '#fcfcfe')
-    if (process.platform === 'win32') mainWindow.setTitleBarOverlay({ color: dark ? '#111318' : '#f3f4f8', symbolColor: dark ? '#969faf' : '#636d80', height: 48 })
+    mainWindow.setBackgroundColor(dark ? '#1d1f23' : '#ffffff')
+    if (process.platform === 'win32') mainWindow.setTitleBarOverlay({ color: dark ? '#17191c' : '#f6f7f8', symbolColor: dark ? '#a6adb8' : '#606873', height: 48 })
   }
   nativeTheme.on('updated', syncChrome)
   const unsubscribeSettings = settings.subscribe((value) => { preferences = value; publish({ type: 'preferences', value }); lifecycle.update(value); nativeTheme.themeSource = value.theme; syncChrome() })
@@ -214,27 +202,9 @@ async function openWorkbench(initialDirectory?: string): Promise<void> {
         else app.quit()
       }).catch(() => {}).finally(() => { decidingClose = false })
   })
-  const contents = mainWindow.webContents
-  contents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  contents.on('will-navigate', (event) => event.preventDefault())
-  contents.on('will-frame-navigate', (event) => event.preventDefault())
-  contents.on('will-redirect', (event) => event.preventDefault())
-  contents.on('will-attach-webview', (event) => event.preventDefault())
   const clipboardAllowed = (permission: string, requester: Electron.WebContents | null) =>
     !!requester && [...windows.values()].some(item => !item.window.isDestroyed() && isClipboardWriteAllowed(permission, requester, item.window.webContents, rendererUrl))
-  contents.session.setPermissionRequestHandler((requester, permission, callback) => callback(clipboardAllowed(permission, requester)))
-  contents.session.setPermissionCheckHandler((requester, permission) => clipboardAllowed(permission, requester))
-  const assets = new Set(['index.html', 'index.js', 'index.css']
-    .map((name) => pathToFileURL(join(__dirname, '../renderer', name)).toString()))
-  contents.session.webRequest.onBeforeRequest((details, callback) => {
-    callback({ cancel: !isAllowedAssetUrl(details.url, assets) })
-  })
-  contents.session.webRequest.onHeadersReceived((details, callback) => {
-    callback({ responseHeaders: {
-      ...details.responseHeaders,
-      'Content-Security-Policy': [`${CONTENT_SECURITY_POLICY}; frame-ancestors 'none'`],
-    } })
-  })
+  applyRendererPolicy(mainWindow.webContents, rendererFile, clipboardAllowed)
   let cleanup: Promise<void> | undefined
   const windowId = mainWindow.id
   function dispose() {
@@ -276,7 +246,7 @@ else {
   app.on('window-all-closed', () => app.quit())
   void app.whenReady().then(async () => {
     if (process.platform === 'win32') app.setAppUserModelId('com.dcode.desktop')
-    tray = new Tray(createTrayIcon())
+    tray = new Tray(appIcon.resize({ width: 32, height: 32 }))
     tray.on('click', () => showWindow())
     tray.on('double-click', () => showWindow())
     await openWorkbench()

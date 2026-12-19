@@ -1,9 +1,29 @@
 // 差异行号与合并提交图回归。
 // 制作人：Moriarty_Dox
 import { describe, expect, it } from 'vitest'
-import { commitGraph, diffRows, pairedDiffRows } from './diffModel.js'
+import { checkpointRows, commitGraph, diffRows, pairedDiffRows } from './diffModel.js'
 
 describe('差异与提交图', () => {
+  it('按结构化行渲染检查点，空行、缩进和加减号不会改变增删侧', () => {
+    const rows = checkpointRows([{ oldStart: 6, newStart: 8, oldCount: 2, newCount: 3, lines: [
+      { type: 'del', oldLine: 6, newLine: null, text: '+++ old' },
+      { type: 'add', newLine: 8, oldLine: null, text: '  --- new' },
+      { type: 'add', newLine: 9, oldLine: null, text: '' },
+      { type: 'ctx', oldLine: 7, newLine: 10, text: 'end' },
+    ] }], '-src/+a.ts')
+    expect(rows[0].text).toEqual('@@ -6,2 +8,3 @@')
+    expect(rows[1]).toMatchObject({ kind: 'remove', file: '-src/+a.ts', oldLine: 6, newLine: undefined })
+    expect(rows[2]).toMatchObject({ kind: 'add', text: '  --- new', newLine: 8, oldLine: undefined })
+    const pairs = pairedDiffRows(rows)
+    expect(pairs[2]).toMatchObject({ left: undefined, right: { text: '', newLine: 9 } })
+    expect(pairs[3]).toMatchObject({ left: { oldLine: 7 }, right: { newLine: 10 } })
+  })
+  it('Git 新增和删除文件使用正确路径，文件末无换行标记不占行号', () => {
+    const rows = diffRows('--- /dev/null\n+++ b/+new.ts\n@@ -0,0 +1 @@\n+++ x\n\\ No newline at end of file\ndiff --git a/-old b/-old\n--- a/-old\n+++ /dev/null\n@@ -1 +0,0 @@\n--- y')
+    expect(rows[3]).toMatchObject({ kind: 'add', file: '+new.ts', newLine: 1, text: '++ x' })
+    expect(rows[4].kind).toBe('meta')
+    expect(rows.at(-1)).toMatchObject({ kind: 'remove', file: '-old', oldLine: 1, text: '-- y' })
+  })
   it('并排视图将同一区块的删除和新增对齐，保留多余行', () => {
     const pairs = pairedDiffRows(diffRows('@@ -1,2 +1 @@\n-one\n-two\n+new'))
     expect(pairs[1]).toMatchObject({ left: { text: 'one', oldLine: 1 }, right: { text: 'new', newLine: 1 } })

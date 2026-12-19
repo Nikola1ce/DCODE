@@ -1,0 +1,29 @@
+.interaction-card {
+  padding: 16px; margin: 12px 0 18px; border-radius: 15px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border-soft)); background: var(--surface);
+}
+.interaction-heading, .interaction-card footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.interaction-heading { color: var(--accent); }
+.interaction-heading > :last-child { margin-left: auto; font-size: 11px; color: var(--muted); padding: 0; }
+.interaction-card h3 { margin: 10px 0 14px; font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
+.interaction-card textarea { display: block; resize: none; field-sizing: content; min-height: 52px; max-height: 124px; line-height: 1.5; margin-top: 10px; }
+.answer-options { display: flex; flex-direction: column; gap: 6px; max-height: 35vh; overflow: auto; padding: 3px; margin: -3px; }
+.answer-options button { justify-content: flex-start; text-align: left; line-height: 1.6; padding: 9px 11px; gap: 10px; border-radius: 10px; }
+.answer-options button > span { overflow-wrap: anywhere; white-space: pre-wrap; }
+.answer-options kbd { display: grid; place-content: center; width: 22px; height: 22px; flex: none; border-radius: 6px; font: 12px var(--mono); color: var(--muted); background: var(--panel); border: 1px solid var(--border-soft); }
+.answer-options button[aria-pressed="true"] { border-color: var(--accent); background: var(--selected); }
+.answer-options button[aria-pressed="true"] kbd { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+.answer-options small { padding: 1px 7px; border-radius: 6px; background: var(--add); color: var(--success); margin-left: auto; flex: none; }
+.interaction-card footer { margin-top: 14px; justify-content: flex-end; }
+.interaction-card footer span { color: var(--muted); font-size: 11px; margin-right: auto; }
+.interaction-card footer button { font-size: 12px; }
+.editor-body.split .interaction-card footer span { flex-basis: 100%; margin-bottom: 4px; }
+.interaction-card:focus-visible, .permission-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.plan-document h2:first-child { margin: 3px 0 18px; font-size: 19px; overflow-wrap: anywhere; }
+.plan-review { padding: 14px; background: var(--panel); border-radius: 10px; max-height: min(320px, 30vh); overflow: auto; }
+.plan-document { padding: 20px; overflow: auto; flex: 1; }
+.answer-receipt { display: grid; gap: 5px; border-left: 2px solid var(--accent); margin: 12px 0; padding: 3px 12px; font-size: 13px; overflow-wrap: anywhere; }
+.answer-receipt span { color: var(--muted); }
+.answer-receipt strong { font-weight: 500; white-space: pre-wrap; }
+.plan-receipt .markdown { padding: 10px 0; color: var(--text); }
+.plan-receipt summary { overflow-wrap: anywhere; }

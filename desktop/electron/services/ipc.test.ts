@@ -1,6 +1,6 @@
 // 从 preload 正常入口调用真实服务，使用模拟窗口/内核和隔离磁盘。
 // 制作人：Moriarty_Dox
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -28,7 +28,9 @@ let routes: Map<string, IpcHandler>
 let snapshot: ConnectionSnapshot
 const event = { sender: {}, senderFrame: null }
 const publish = vi.fn()
+const reveal = vi.fn()
 beforeEach(async () => {
+  reveal.mockClear()
   root = await mkdtemp(join(tmpdir(), 'dcode-service-ipc-'))
   cwd = join(root, 'project'); disk.directory = join(root, 'config')
   await mkdir(cwd); await mkdir(disk.directory)
@@ -38,11 +40,11 @@ beforeEach(async () => {
     createConnection: async () => ({
       start: async () => snapshot, shutdown: async () => {}, subscribe: () => () => {},
       getSnapshot: () => snapshot, sendPrompt: () => ({ requestId: 'request' }),
-      cancelTurn: async () => {}, respondPermission: () => {},
+      cancelTurn: async () => {}, respondInteraction: () => {}, respondPermission: () => {},
     }),
   })
   services = new DesktopServices(controller, new SettingsService(disk.directory), {
-    confirm: async () => false, trash: async () => {},
+    confirm: async () => false, trash: async () => {}, reveal,
   }, publish)
   routes = new Map()
   installIpcRoutes({ handle: (channel, handler) => { routes.set(channel, handler) }, removeHandler: (channel) => { routes.delete(channel) } },
@@ -52,6 +54,21 @@ beforeEach(async () => {
 afterEach(async () => { await controller.dispose(); await services.dispose(); await rm(root, { recursive: true, force: true }) })
 
 describe('服务 IPC 与生命周期', () => {
+  it('只向宿主定位当前授权项目的普通文件，拒绝目录、越界、额外参数和外部链接', async () => {
+    expect(await api.revealFile('示例.txt')).toMatchObject({ ok: false, error: { code: 'NO_WORKSPACE' } })
+    await api.chooseWorkspace()
+    await writeFile(join(cwd, '示例.txt'), '内容')
+    await mkdir(join(cwd, 'src'))
+    await writeFile(join(disk.directory, 'outside.txt'), '内容')
+    await symlink(disk.directory, join(cwd, 'link'), process.platform === 'win32' ? 'junction' : 'dir')
+    for (const value of ['../config/outside.txt', 'C:/outside.txt', '.git/config', 'src', 'link/outside.txt', '']) {
+      expect(await api.revealFile(value)).toMatchObject({ ok: false })
+    }
+    expect(await routes.get(CHANNELS.revealFile)!(event, '示例.txt', 'extra')).toMatchObject({ ok: false })
+    expect(reveal).not.toHaveBeenCalled()
+    expect(await api.revealFile('示例.txt')).toEqual({ ok: true, value: undefined })
+    expect(reveal).toHaveBeenCalledExactlyOnceWith(join(cwd, '示例.txt'))
+  })
   it('仅注册固定通道，原生授权前文件/会话访问被拒绝，偏好可独立访问', async () => {
     expect([...routes.keys()].sort()).toEqual(Object.values(CHANNELS).filter((channel) => channel !== CHANNELS.event).sort())
     expect(await api.readFile('file.txt')).toMatchObject({ ok: false, error: { code: 'NO_WORKSPACE' } })
@@ -101,6 +118,8 @@ describe('服务 IPC 与生命周期', () => {
       [CHANNELS.gitCommit, ['', 'a'.repeat(64)]], [CHANNELS.gitCommit, ['message', 'HEAD']],
       [CHANNELS.gitCommitDiff, ['--help']], [CHANNELS.openSession, ['../session']],
       [CHANNELS.getSessionHistory, ['../session']], [CHANNELS.getSessionHistory, ['id', { direction: 'after', id: 'row', offset: -1 }]],
+      [CHANNELS.getSessionHistory, ['id', -1, 'a']], [CHANNELS.getSessionHistory, ['id', 2000, 'a']],
+      [CHANNELS.getSessionHistory, ['id', 0, ' ']], [CHANNELS.getSessionHistory, ['id', 0.1, 'b']],
       [CHANNELS.manageWorktree, [{ action: 'remove', id: '../repo', revision: '0'.repeat(64) }]],
       [CHANNELS.manageWorktree, [{ action: 'theirs', id: 'task-aaaaaa', revision: '0'.repeat(64), path: '../outside' }]],
       [CHANNELS.listRecentWorkspaces, [1]], [CHANNELS.openRecentWorkspace, ['../workspace']],

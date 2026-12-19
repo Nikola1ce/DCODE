@@ -15,11 +15,13 @@ export function createDesktopBridge(transport: BridgeTransport): Readonly<Deskto
     getModelSettings: () => transport.invoke(CHANNELS.getModelSettings) as ReturnType<DesktopApi['getModelSettings']>,
     validateModelSettings: (input) => transport.invoke(CHANNELS.validateModelSettings, input) as ReturnType<DesktopApi['validateModelSettings']>,
     saveModelSettings: (input) => transport.invoke(CHANNELS.saveModelSettings, input) as ReturnType<DesktopApi['saveModelSettings']>,
+    selectModel: (input) => transport.invoke(CHANNELS.selectModel, input) as ReturnType<DesktopApi['selectModel']>,
     searchFiles: (query) => transport.invoke(CHANNELS.searchFiles, query) as ReturnType<DesktopApi['searchFiles']>,
     listRecentWorkspaces: () => transport.invoke(CHANNELS.listRecentWorkspaces) as ReturnType<DesktopApi['listRecentWorkspaces']>,
     openRecentWorkspace: (id) => transport.invoke(CHANNELS.openRecentWorkspace, id) as ReturnType<DesktopApi['openRecentWorkspace']>,
     listFiles: (path) => transport.invoke(CHANNELS.listFiles, path) as ReturnType<DesktopApi['listFiles']>,
     readFile: (path) => transport.invoke(CHANNELS.readFile, path) as ReturnType<DesktopApi['readFile']>,
+    revealFile: (path) => transport.invoke(CHANNELS.revealFile, path) as ReturnType<DesktopApi['revealFile']>,
     watchWorkspace: (enabled) => transport.invoke(CHANNELS.watchWorkspace, enabled) as ReturnType<DesktopApi['watchWorkspace']>,
     terminal: action => transport.invoke(CHANNELS.terminal, action) as ReturnType<DesktopApi['terminal']>,
     listWorktrees: () => transport.invoke(CHANNELS.listWorktrees) as ReturnType<DesktopApi['listWorktrees']>,
@@ -37,7 +39,8 @@ export function createDesktopBridge(transport: BridgeTransport): Readonly<Deskto
     gitHistory: () => transport.invoke(CHANNELS.gitHistory) as ReturnType<DesktopApi['gitHistory']>,
     gitCommitDiff: (hash) => transport.invoke(CHANNELS.gitCommitDiff, hash) as ReturnType<DesktopApi['gitCommitDiff']>,
     forkSession: (id, target) => transport.invoke(CHANNELS.forkSession, id, target) as ReturnType<DesktopApi['forkSession']>,
-    getSessionHistory: (id, target, query) => transport.invoke(CHANNELS.getSessionHistory, id, ...(typeof target === 'string' ? [target, query ?? ''] : target ? [target] : [])) as ReturnType<DesktopApi['getSessionHistory']>,
+    getSessionHistory: (id, target, query) => transport.invoke(CHANNELS.getSessionHistory, id,
+      ...(typeof target === 'string' || typeof target === 'number' ? [target, query ?? ''] : target ? [target] : [])) as ReturnType<DesktopApi['getSessionHistory']>,
     openSession: (id) => transport.invoke(CHANNELS.openSession, id) as ReturnType<DesktopApi['openSession']>,
     listSessions: (archived, query) => transport.invoke(CHANNELS.listSessions, archived, ...(query ? [query] : [])) as ReturnType<DesktopApi['listSessions']>,
     updateSession: (id, patch) => transport.invoke(CHANNELS.updateSession, id, patch) as ReturnType<DesktopApi['updateSession']>,
@@ -52,9 +55,12 @@ export function createDesktopBridge(transport: BridgeTransport): Readonly<Deskto
     getSnapshot: () => transport.invoke(CHANNELS.snapshot) as ReturnType<DesktopApi['getSnapshot']>,
     chooseWorkspace: () => transport.invoke(CHANNELS.chooseWorkspace) as ReturnType<DesktopApi['chooseWorkspace']>,
     reconnect: () => transport.invoke(CHANNELS.reconnect) as ReturnType<DesktopApi['reconnect']>,
-    sendPrompt: (text, followUp, image) => transport.invoke(CHANNELS.prompt, text, ...(followUp || image ? [followUp ?? null] : []), ...(image ? [image] : [])) as ReturnType<DesktopApi['sendPrompt']>,
+    sendPrompt: (text, followUp, image, planOnly) => transport.invoke(CHANNELS.prompt, text,
+      ...(planOnly ? [followUp ?? null, image ?? null, planOnly] : followUp || image
+        ? [followUp ?? null, ...(image ? [image] : [])] : [])) as ReturnType<DesktopApi['sendPrompt']>,
     cancelTurn: () => transport.invoke(CHANNELS.cancel) as ReturnType<DesktopApi['cancelTurn']>,
     respondPermission: (permissionId, decision) => transport.invoke(CHANNELS.permission, permissionId, decision) as ReturnType<DesktopApi['respondPermission']>,
+    respondInteraction: (id, reply) => transport.invoke(CHANNELS.interaction, id, reply) as ReturnType<DesktopApi['respondInteraction']>,
     subscribe: (listener) => {
       if (typeof listener !== 'function') throw new TypeError('listener must be a function')
       let active = true

@@ -53,11 +53,31 @@ describe('会话与用量服务', () => {
     expect(JSON.stringify(seen)).not.toMatch(/internal-reasoning|private system/)
     const splitHit = await service.history(cwd, recorder.id, 'large', 'x🙂')
     expect(splitHit.messages.slice(0, 2).map(row => row.text.slice(...row.highlight!)).join('')).toBe('x🙂')
+    const search = await service.history(cwd, recorder.id, 0, 'x🙂')
+    expect(search.match).toEqual({ count: 1, index: 0, capped: false })
+    expect(search.messages.slice(0, 2).map(row => row.text.slice(...row.highlight!)).join('')).toBe('x🙂')
+    expect((await service.history(cwd, recorder.id, 1999, 'y')).match).toEqual({ count: 2000, index: 1999, capped: true })
     const cursor = page.after!
     recorder.append({ role: 'user', content: '追加' })
     const next = await service.history(cwd, recorder.id, cursor)
     expect(next.messages[0]).toMatchObject({ id: cursor.id, offset: cursor.offset })
     expect((await service.history(cwd, recorder.id, 'large', '🙂')).messages[0]?.text).toContain('🙂')
+  })
+
+  it('会话查找支持字面特殊字符、同一消息多次命中、工具输出和追加后的刷新', async () => {
+    const recorder = create()
+    recorder.append({ id: 'match', role: 'assistant', content: 'İ [A.*] 其他 [a.*]', reasoning: 'private reasoning' })
+    recorder.append({ id: 'tool-call', role: 'assistant', content: '', toolCalls: [{ id: 't1', name: 'run_command', argsJson: '{}' }] })
+    recorder.append({ id: 'output', role: 'tool', toolCallId: 't1', toolName: 'run_command', content: '运行结果 [a.*]' })
+    const first = await service.history(cwd, recorder.id, 0, '[a.*]')
+    expect(first.match).toEqual({ count: 3, index: 0, capped: false })
+    expect(first.messages[0]).toMatchObject({ id: 'match', highlight: [2, 7] })
+    const second = await service.history(cwd, recorder.id, 1, '[a.*]')
+    expect(second.messages[0].highlight![0]).toBe(second.messages[0].text.lastIndexOf('[a.*]'))
+    expect((await service.history(cwd, recorder.id, 2, '[a.*]')).messages[0]).toMatchObject({ id: 'output', tool: 'run_command' })
+    expect((await service.history(cwd, recorder.id, 0, 'private')).match?.count).toBe(0)
+    recorder.append({ role: 'user', content: '追加 [a.*]' })
+    expect((await service.history(cwd, recorder.id, 3, '[a.*]')).match).toMatchObject({ count: 4, index: 3 })
   })
 
   it('正文搜索限定在所属项目的对话消息，旧消息可定位并派生独立会话', async () => {

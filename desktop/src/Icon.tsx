@@ -11,7 +11,15 @@ const paths = {
   search: 'M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15 M16 16l5 5',
   plus: 'M12 5v14 M5 12h14',
   minus: 'M5 12h14',
-  more: 'M5 12h.01 M12 12h.01 M19 12h.01',
+  more: 'M5 12h.2 M12 12h.2 M19 12h.2',
+  archive: 'M3 4h18v5H3z M5 9v11h14V9 M10 13h4',
+  pin: 'm14 3 7 7-3 1-4 4-1 5-9-9 5-1 4-4z M8 16l-5 5',
+  image: 'M3 5h18v14H3z M3 17l5-5 4 4 4-6 5 7 M9 9a1 1 0 1 0-2 0 1 1 0 0 0 2 0',
+  effort: 'M4 18v-3 M9 18v-7 M14 18V8 M19 18V4',
+  edit: 'M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6 M16 5l3 3 M9 15l1-4 8-8a2.1 2.1 0 0 1 3 3l-8 8z',
+  wrap: 'M3 6h18 M3 12h14a3 3 0 0 1 0 6h-5 M15 15l-3 3 3 3 M3 18h4',
+  at: 'M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M16 8v6a3 3 0 0 0 6 0v-2a10 10 0 1 0-5 8.7',
+  layers: 'm12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5',
   close: 'm6 6 12 12 M6 18 18 6',
   chevron: 'm8 10 4 4 4-4',
   right: 'm9 6 6 6-6 6',
@@ -21,6 +29,7 @@ const paths = {
   down: 'M12 5v14 m-6-6 6 6 6-6',
   stop: 'M6 6h12v12H6z',
   sidebar: 'M3 4h18v16H3z M9 4v16',
+  split: 'M3 4h18v16H3z M12 4v16 M6 8h3 M15 8h3',
   terminal: 'm5 7 5 5-5 5 M13 17h6',
   copy: 'M8 8h12v13H8z M16 8V3H3v13h5',
   undo: 'M4 10h9a7 7 0 0 1 7 7 M4 10l5-5 M4 10l5 5',
@@ -37,5 +46,12 @@ const paths = {
 
 export type IconName = keyof typeof paths
 export function Icon({ name, size = 18, className = '' }: { name: IconName; size?: number; className?: string }) {
-  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={`icon ${className}`}><path d={paths[name]} /></svg>
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={name === 'more' ? 3 : 1.65} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={`icon ${className}`}><path d={paths[name]} /></svg>
+}
+
+export function DcodeMark({ size = 25 }: { size?: number }) {
+  return <svg className="dcode-mark" width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" fill="currentColor">
+    <path fillRule="evenodd" d="M3 4h12.8a12 12 0 0 1 0 24H3l4-6h8.8a6 6 0 1 0 0-12H7z" />
+    <path d="M2 12h6l3 4-3 4H2l3-4z" />
+  </svg>
 }

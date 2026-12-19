@@ -20,6 +20,36 @@ const sampleUsage = {
 }
 
 describe('providers/pricing', () => {
+  it.each([
+    ['gpt-6.3-astra', 8, 0.4, 10, 40], ['gpt-6.2-sol', 2, 0.1, 2.5, 10],
+    ['gpt-6.1-terra', 1, 0.05, 1.25, 5], ['gpt-6-luna', 0.1, 0.01, 0.125, 0.5],
+  ] as const)('%s 缓存命中、30 分钟/12 小时写入按各自价格计费，不重复计算', (model, input, hit, write, output) => {
+    const amount = calcCostForProvider('openai', model, { prompt_tokens: 1000, completion_tokens: 100,
+      prompt_tokens_details: { cached_tokens: 300, cache_write_tokens: 600,
+        cache_write_tokens_details: { ttl_30m_tokens: 500, ttl_12h_tokens: 100 } } })
+    expect(amount).toBeCloseTo((100 * input + 300 * hit + 700 * write + 100 * output) / 1e6, 10)
+  })
+
+  it('按单次请求实际输入长度分档，快照 ID 保持同价，短窗口型号不触发长窗口加价', () => {
+    const model = 'gpt-6.3-astra-2026-12-01'
+    expect(getModelPricingStatus('openai', model)).toBe('priced')
+    expect(calcCostForProvider('openai', model, { prompt_tokens: 272000, completion_tokens: 1000 }))
+      .toBeCloseTo((272000 * 8 + 1000 * 40) / 1e6, 10)
+    expect(calcCostForProvider('openai', model, { prompt_tokens: 272001, completion_tokens: 1000,
+      prompt_cache_hit_tokens: 100000, prompt_cache_write_tokens: 50000 }))
+      .toBeCloseTo((122001 * 16 + 100000 * 0.8 + 50000 * 20 + 1000 * 60) / 1e6, 10)
+    expect(calcCostForProvider('openai', 'gpt-5.4-mini', { prompt_tokens: 300000 })).toBeCloseTo(0.225, 10)
+  })
+
+  it('智谱 GLM-5.4、Flash 按公开人民币单价换算，5.1 在 32K 分档', () => {
+    expect(calcCostForProvider('zhipu', 'GLM-5.4', sampleUsage)).toBeCloseTo((800 * 8 + 200 * 2 + 500 * 28) / 7.2e6, 10)
+    expect(calcCostForProvider('zhipu', 'glm-5.3-flash', sampleUsage)).toBeCloseTo((800 * 0.8 + 200 * 0.23 + 500 * 2.8) / 7.2e6, 10)
+    expect(calcCostForProvider('zhipu', 'glm-5.1', { prompt_tokens: 31999 })).toBeCloseTo(31999 * 6 / 7.2e6, 10)
+    expect(calcCostForProvider('zhipu', 'glm-5.1', { prompt_tokens: 32000 })).toBeCloseTo(32000 * 8 / 7.2e6, 10)
+    expect(getModelPricingStatus('zhipu', 'glm-4.6v-flash')).toBe('free')
+    expect(getModelPricingStatus('openai', 'constructor')).toBe('unknown')
+  })
+
   it('GPT-6.1 按 OpenAI cached_tokens 计算缓存优惠', () => {
     const cost = calcCostForProvider('openai', 'gpt-6.1-sol', {
       prompt_tokens: 1000, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 800 },

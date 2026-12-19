@@ -3,11 +3,24 @@
 import type { ConnectionSnapshot, Result } from './api.js'
 import type { ProviderId } from '../../src/providers/types.js'
 import type { ReasoningEffort } from '../../src/constants.js'
+import type { ModelCapabilities } from '../../src/providers/modelCapabilities.js'
 
+export interface ModelChoice extends ModelCapabilities {
+  value: string; label: string; hint?: string
+  contextWindow: number; contextOptions: number[]
+  effectiveEffort?: ReasoningEffort
+  pricing: 'free' | 'priced' | 'unknown'
+}
+/** 快速切换只接受目录中的选择，连接参数须走完整设置页。 */
+export interface ModelSelection {
+  provider: ProviderId; model: string
+  reasoningEffort?: ReasoningEffort
+  contextWindow?: number
+}
 export interface ProviderSettings {
   id: ProviderId; name: string; baseURL: string; model: string
-  models: { value: string; label: string; hint?: string }[]
-  hasApiKey: boolean; requiresApiKey: boolean; environmentKey: boolean; hasProxy: boolean
+  models: ModelChoice[]
+  configured: boolean; hasApiKey: boolean; requiresApiKey: boolean; environmentKey: boolean; hasProxy: boolean
 }
 export interface ModelSettings {
   provider: ProviderId; model: string; reasoningEffort: ReasoningEffort; showThinking: boolean
@@ -22,6 +35,7 @@ import type {
   CheckpointReviewResult, CheckpointReviewMutation, CheckpointSummary, SessionUndoResult,
 } from '../../src/core/checkpoint.js'
 
+export type { CheckpointFileDiff } from '../../src/core/checkpoint.js'
 export interface ReviewListing {
   turns: {
     turnId: string | null
@@ -36,6 +50,7 @@ export interface RecentWorkspace { id: string; path: string; openedAt: number }
 export interface FileListing { entries: FileEntry[]; truncated: boolean }
 export type FilePreview =
   | { kind: 'text'; path: string; text: string; size: number; truncated: boolean }
+  | { kind: 'image'; path: string; size: number; mime: import('./raster.js').RasterMime; bytes: Uint8Array }
   | { kind: 'binary'; path: string; size: number }
 export interface GitEntry { path: string; originalPath?: string; index: string; worktree: string }
 export interface GitStatus { branch: string; entries: GitEntry[]; revision?: string; upstream?: string; ahead?: number; behind?: number }
@@ -62,12 +77,15 @@ export interface WorktreeInput {
 }
 export interface GitRemoteInput { action: 'fetch' | 'pull' | 'push'; remote: string; revision: string }
 export interface HistoryCursor { id: string; offset: number; direction: 'before' | 'after' }
+/** 字符串定位消息，数字按从 0 开始的命中序号查找，游标用于翻页。 */
+export type HistoryTarget = string | number | HistoryCursor
 export interface HistoryMessage {
   id: string; role: 'user' | 'assistant' | 'tool'; text: string; offset: number
   continued: boolean; tool?: string; failed?: boolean; highlight?: [number, number]
 }
 export interface SessionHistory {
   messages: HistoryMessage[]; truncated: boolean; before?: HistoryCursor; after?: HistoryCursor
+  match?: { index: number; count: number; capped: boolean }
 }
 export interface TextDiff { text: string; truncated: boolean }
 export interface SessionPresentation { title?: string; pinned?: boolean; archived?: boolean }
@@ -105,6 +123,7 @@ export interface ServicesApi {
   getModelSettings(): Promise<Result<ModelSettings>>
   validateModelSettings(input: ModelSettingsInput): Promise<Result<string>>
   saveModelSettings(input: ModelSettingsInput): Promise<Result<ConfigurationSave>>
+  selectModel(input: ModelSelection): Promise<Result<ConfigurationSave>>
   searchFiles(query: string): Promise<Result<FileListing>>
   listRecentWorkspaces(): Promise<Result<RecentWorkspace[]>>
   openRecentWorkspace(id: string): Promise<Result<ConnectionSnapshot | null>>
@@ -114,6 +133,7 @@ export interface ServicesApi {
   undoReview(sessionId: string, checkpointId: string): Promise<Result<SessionUndoResult>>
   listFiles(path: string): Promise<Result<FileListing>>
   readFile(path: string): Promise<Result<FilePreview>>
+  revealFile(path: string): Promise<Result<void>>
   watchWorkspace(enabled: boolean): Promise<Result<void>>
   listWorktrees(): Promise<Result<ManagedWorktree[]>>
   manageWorktree(input: WorktreeInput): Promise<Result<string>>
@@ -130,7 +150,7 @@ export interface ServicesApi {
   gitHistory(): Promise<Result<GitCommit[]>>
   gitCommitDiff(hash: string): Promise<Result<TextDiff>>
   forkSession(id: string, messageId: string): Promise<Result<string>>
-  getSessionHistory(id: string, target?: string | HistoryCursor, query?: string): Promise<Result<SessionHistory>>
+  getSessionHistory(id: string, target?: HistoryTarget, query?: string): Promise<Result<SessionHistory>>
   openSession(id: string | null): Promise<Result<void>>
   listSessions(archived: boolean, query?: string): Promise<Result<SessionListing>>
   updateSession(id: string, patch: SessionPresentation): Promise<Result<void>>

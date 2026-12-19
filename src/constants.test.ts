@@ -1,5 +1,5 @@
 // 推理强度与思维链预算相关常量/工具函数的单元测试。
-// 覆盖四级强度校验、DeepSeek 兼容映射、thinking budget 区间校验与解析、提示音音量夹紧与解析。
+// 覆盖推理强度校验、DeepSeek 兼容映射、thinking budget 区间校验与解析、提示音音量夹紧与解析。
 // 制作人：Moriarty_Dox
 
 import { describe, expect, it } from 'vitest'
@@ -20,20 +20,20 @@ import {
   parseThinkingBudget,
 } from './constants.js'
 
-describe('reasoning effort 四级强度', () => {
-  it('REASONING_EFFORTS 暴露 low/medium/high/max 四档', () => {
-    expect(REASONING_EFFORTS).toEqual(['low', 'medium', 'high', 'max'])
+describe('reasoning effort', () => {
+  it('REASONING_EFFORTS 包含新模型的 none 与 xhigh', () => {
+    expect(REASONING_EFFORTS).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
   })
 
   it('默认强度为 high', () => {
     expect(DEFAULT_REASONING_EFFORT).toBe('high')
   })
 
-  it('isValidReasoningEffort 接受四档、拒绝非法值', () => {
+  it('isValidReasoningEffort 接受已知档位、拒绝非法值', () => {
     for (const e of REASONING_EFFORTS) {
       expect(isValidReasoningEffort(e)).toBe(true)
     }
-    expect(isValidReasoningEffort('xhigh')).toBe(false)
+    expect(isValidReasoningEffort('ultra')).toBe(false)
     expect(isValidReasoningEffort('')).toBe(false)
     expect(isValidReasoningEffort('HIGH')).toBe(false)
   })

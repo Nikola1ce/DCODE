@@ -44,8 +44,9 @@ export interface DeepMessage {
   toolCallId?: string
   // 仅 tool：对应的工具名称（用于 UI 展示）。
   toolName?: string
-  // 仅 assistant（deepseek-reasoner）：思维链内容，仅用于展示，不回传给 API。
+  // 仅 assistant：同一供应商按其协议续接推理内容，跨供应商时不转发。
   reasoning?: string
+  reasoningProvider?: string
   // Responses API 的完整输出项（含加密推理），用于工具续接与会话恢复。
   responseOutput?: ResponseOutputItem[]
   // 该 tool 结果是否为错误结果（影响 UI 配色）。

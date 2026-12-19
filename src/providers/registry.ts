@@ -27,6 +27,7 @@ import { DEFAULT_OPENAI_MODEL, OPENAI_CHAT_MODELS, getOpenAIModelHint } from './
 import { ZHIPU_CHAT_MODELS, formatZhipuModelLabel, getZhipuModelHint } from './zhipuModels.js'
 import { renderProxyHint } from './proxy.js'
 import { modelHasContextChoices } from './contextWindow.js'
+import { describeEffort } from './modelCapabilities.js'
 
 // 多档上下文模型在选择器右侧 hint 追加的标记，提示用户切换后可用 /model context 调整窗口。
 const MULTI_CONTEXT_BADGE = '· 多档上下文'
@@ -250,7 +251,8 @@ export function getModelSelectOptions(config: DCodeConfig): ModelSelectOption[] 
   const def = getProviderDefinition(id)
   const models = getSuggestedModelsForProvider(config)
   // 手动填写或旧版本保存的模型仍可在菜单中定位。
-  const belongsToOtherProvider = Object.values(BUILTIN_PROVIDERS).some(
+  // 兼容服务与本地部署可能直接沿用云端模型名。
+  const belongsToOtherProvider = id !== 'custom' && id !== 'ollama' && Object.values(BUILTIN_PROVIDERS).some(
     (provider) => provider.id !== id && provider.suggestedModels?.includes(config.model),
   )
   if (config.model && !models.includes(config.model) && !belongsToOtherProvider) models.unshift(config.model)
@@ -265,7 +267,9 @@ export function getModelSelectOptions(config: DCodeConfig): ModelSelectOption[] 
     return models.map((m) => ({
       label: m,
       value: m,
-      hint: withContextBadge(m, m === PRO_MODEL ? '高级模型 · 推理/编码更强' : '默认 · 快速且经济'),
+      hint: withContextBadge(m, m === PRO_MODEL ? 'V4 Pro · 复杂推理与编码'
+        : m === DEFAULT_MODEL ? '默认 · V4.1 Flash · 支持图片'
+        : m.startsWith('deepseek-v4-flash') ? '兼容别名 · 路由至 Flash' : '官方已下线 · 请切换至 deepseek-flash'),
     }))
   }
 
@@ -280,7 +284,7 @@ export function getModelSelectOptions(config: DCodeConfig): ModelSelectOption[] 
   return models.map((m) => ({
     label: m,
     value: m,
-    hint: withContextBadge(m, getOpenAIModelHint(m, def.defaultModel)),
+    hint: withContextBadge(m, id === 'openai' ? getOpenAIModelHint(m, def.defaultModel) : undefined),
   }))
 }
 
@@ -447,7 +451,7 @@ export function renderProviderStatus(config: DCodeConfig): string {
     `  API 端点：${resolveProviderBaseURL(config)}`,
     `  API Key：${masked}`,
     `  当前模型：${config.model}`,
-    `  思维链/thinking：${def.supportsThinking ? '支持' : '不支持'}`,
+    `  推理强度：${describeEffort(id, config.model, config.reasoningEffort, config.showThinking)}`,
     `  建议模型：${models}`,
     renderProxyHint(config),
     '',

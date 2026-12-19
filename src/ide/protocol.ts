@@ -9,7 +9,7 @@
 //   3. 所有消息都带 type 判别字段，便于在两端做穷尽式 switch 与类型收窄。
 // 制作人：Moriarty_Dox
 
-import type { DeepMessage, PermissionDecision, PermissionRequest, ToolFileChange, ToolResult } from '../core/types.js'
+import type { DeepMessage, PermissionDecision, PermissionRequest, TodoItem, ToolFileChange, ToolResult } from '../core/types.js'
 import type { CheckpointSummary, CheckpointDiffResult, SessionUndoResult } from '../core/checkpoint.js'
 import type { HostToolDeclaration, HostToolMessage } from './hostTools.js'
 import type { ReasoningEffort } from '../constants.js'
@@ -28,6 +28,9 @@ import { StringDecoder } from 'node:string_decoder'
 export const IDE_PROTOCOL_VERSION = 5
 
 export interface IdeCapabilities {
+  planOnly?: boolean
+  contextUsage?: boolean
+  taskProgress?: boolean
   reasoningEffort?: boolean
   historySnapshot?: boolean
   turnMetadata?: boolean
@@ -39,6 +42,13 @@ export interface IdeCapabilities {
   imageInput?: boolean
   steer?: boolean
   forkSession?: boolean
+}
+
+/** 当前模型的实际请求视图估算，无需将聊天内容传给渲染进程。 */
+export interface ContextUsage {
+  used: number
+  window: number
+  threshold: number
 }
 
 /** UI 历史投影：不下发 system 提示或 Responses API 的内部/加密输出。 */
@@ -82,6 +92,8 @@ export interface ContextAttachment {
 // 发起一轮对话：把用户输入交给 Agent 主循环执行。
 export interface ClientPromptMessage {
   type: 'prompt'
+  /** 仅收紧当前回合的工具权限，不改变后续请求和持久化配置。 */
+  planOnly?: true
   // 客户端生成的轮次 id，用于把后续的流式事件、完成/错误回执关联到本轮。
   requestId: string
   // 用户输入文本（可能由扩展拼接了选区代码、文件路径等上下文）。
@@ -231,6 +243,7 @@ export interface ModelOption {
 
 // 服务端就绪（启动并完成 Agent 初始化后第一条消息）。
 export interface ServerReadyMessage {
+  contextUsage?: ContextUsage
   memorySources?: string[]
   type: 'ready'
   capabilities?: IdeCapabilities
@@ -305,6 +318,8 @@ export interface ServerToolEndMessage {
   // 工具回传给模型的完整文本（客户端可折叠展示）。
   detail?: string
   changedFiles?: ToolFileChange[]
+  // 仅 todo_write 成功后更新；空列表表示清空。完整工具参数无需交给桌面页面。
+  taskProgress?: { items: TodoItem[]; completed: number; total: number }
 }
 
 // 服务端发起权限请求：等待客户端 permission_response。
@@ -325,6 +340,8 @@ export interface ServerTurnDoneMessage {
   reason: 'final' | 'max_iterations' | 'aborted'
   // 本轮累计成本（美元，估算；免费模型为 0）。
   costUsd: number
+  // 兼容旧客户端的数值字段，缺失用量或价格时明确告知总价未知。
+  costKnown?: boolean
   // 本轮使用的 token 统计（可选）。
   usage?: {
     promptTokens?: number
@@ -342,6 +359,8 @@ export interface ServerTurnErrorMessage {
 
 // 服务端状态变更通知（模型/权限模式/会话被切换后回推，便于客户端刷新 UI）。
 export interface ServerStatusMessage {
+  contextUsage?: ContextUsage
+  capabilities?: IdeCapabilities
   memorySources?: string[]
   type: 'status'
   reasoningEffort?: ReasoningEffort

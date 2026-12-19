@@ -1,12 +1,15 @@
 // 桌面工作台：会话、资源管理器、源代码管理、审阅、用量与设置。
 // 制作人：Moriarty_Dox
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent } from 'react'
 import type { ConnectionPhase, DesktopEvent, Result } from '../shared/api.js'
+import { MAX_PROMPT_BYTES } from '../shared/api.js'
+import { composePrompt, previousDraft } from '../shared/prompt.js'
 import { INITIAL_CHAT_STATE, reduceEvents } from './state.js'
 import type { DesktopPreferences, ModelSettings, HistoryCursor, SessionHistory } from '../shared/services.js'
 import { TerminalPanel } from './TerminalPanel.js'
 import { prepareImage } from './prepareImage.js'
+import { ImageAttachment } from './LocalImage.js'
 import { WorktreeDialog } from './WorktreeDialog.js'
 import { CommandPalette } from './CommandPalette.js'
 import type { DesktopCommand } from './CommandPalette.js'
@@ -14,13 +17,22 @@ import { DocumentView, filePreview, referenceLabel, type ChatReference } from '.
 import type { DocumentPreview } from './DocumentView.js'
 import { SourceControl } from './SourceControl.js'
 import { FilesPanel, ProjectsPanel, ReviewPanel, ReviewEditor, SessionsPanel, UsagePanel } from './WorkspacePanels.js'
-import { unwrap, useDraft } from './serviceHooks.js'
-import { Icon } from './Icon.js'
-import { Markdown } from './Markdown.js'
+import { readWhenReady, unwrap, useDraft } from './serviceHooks.js'
+import { Icon, DcodeMark } from './Icon.js'
+import { ContextGauge, ModelPicker } from './ModelPicker.js'
+import { activeModel, contextEstimate, EFFORT_NAMES, type PickerMode } from './modelChoices.js'
+import { PromptInput } from './PromptInput.js'
+import type { ModelSelection } from '../shared/services.js'
+import { Markdown, OpenProjectLink } from './Markdown.js'
+import type { ProjectLink } from './projectLinks.js'
+import { Turn, UserPrompt } from './Turn.js'
+import { Approval } from './Approval.js'
+import { InteractionCard } from './InteractionCard.js'
 import { CopyButton } from './CopyButton.js'
 import { SettingsPage, SettingsNavigation } from './SettingsPage.js'
 import type { SettingsSection } from './SettingsPage.js'
 import { useWorkspaceLayout } from './useWorkspaceLayout.js'
+import { useChatFind } from './useChatFind.js'
 
 const PHASE_LABELS: Record<ConnectionPhase, string> = {
   disconnected: '未连接', starting: '连接中', ready: '就绪', running: '执行中',
@@ -32,10 +44,12 @@ export function App() {
   const [panel, setPanel] = useState('sessions')
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('models')
   const previousPanel = useRef('sessions')
-  const layout = useWorkspaceLayout()
+  const layout = useWorkspaceLayout(state.snapshot.cwd)
   const [worktreeDialog, setWorktreeDialog] = useState<string | null>(null)
   const [palette, setPalette] = useState<'commands' | 'files' | null>(null)
   const [configuration, setConfiguration] = useState<ModelSettings | null>(null)
+  const [picker, setPicker] = useState<PickerMode | null>(null)
+  const [planningFor, setPlanningFor] = useState<string | null>(null)
   const [previewTab, setPreviewTab] = useState<{ document: DocumentPreview; identity: string; visible: boolean } | null>(null)
   const chatTab = useRef<HTMLButtonElement>(null)
   const [revision, setRevision] = useState(0)
@@ -51,17 +65,33 @@ export function App() {
   const messages = useRef<HTMLElement>(null)
   const messageContent = useRef<HTMLDivElement>(null)
   const prompt = useRef<HTMLTextAreaElement>(null)
+  const insertFile = useRef<() => void>(null)
   const followOutput = useRef(true)
+  const beforeFind = useRef<{ identity: string; top: number; follow: boolean } | null>(null)
   const [showLatest, setShowLatest] = useState(false)
   const loadedHistory = useRef<string | null>(null)
   const { snapshot, turns } = state
-  const historical = browsing?.session === snapshot.sessionId ? browsing : null
+  const { model, effort } = activeModel(configuration, snapshot)
+  const projectName = snapshot.cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '工作台'
+  const finder = useChatFind(snapshot.sessionId)
+  const historical = finder.hit ?? (browsing?.session === snapshot.sessionId ? browsing : null)
   const visibleHistory = historical?.page ?? history
   const identity = `${snapshot.cwd}:${snapshot.sessionId}`
+  const supportsPlanning = snapshot.capabilities.includes('planOnly')
+  const planOnly = planningFor === identity
   const preview = previewTab?.identity === identity ? previewTab.document : null
   const showingPreview = !!preview && !!previewTab?.visible
+  const split = showingPreview && layout.wide && layout.split
+  const reviewingPlan = split && !!preview?.markdown && snapshot.interaction?.kind === 'plan'
+    && preview.text === snapshot.interaction.markdown && preview.title === snapshot.interaction.title
+  const lastPrompt = turns.at(-1)?.prompt ?? history.messages.findLast(message => message.role === 'user' && !message.continued)?.text
+  const restorable = previousDraft(lastPrompt)
   const currentIdentity = useRef(identity)
   currentIdentity.current = identity
+  const openLink = useCallback(({ path, line }: ProjectLink) => {
+    if (currentIdentity.current !== identity) return
+    setPreviewTab({ document: { ...filePreview(path), revealLine: line }, identity, visible: true })
+  }, [identity])
   function openDocument(document: DocumentPreview) {
     if (currentIdentity.current === identity) {
       setPreviewTab({ document, identity, visible: true })
@@ -78,12 +108,24 @@ export function App() {
   const [picture, setPicture] = useState<{ identity: string; data: string; name: string } | null>(null)
   const imagePicker = useRef<HTMLInputElement>(null)
   const attachedImage = picture?.identity === identity ? picture : null
+  const hasVision = snapshot.capabilities.includes('imageInput')
+  const [readingImage, setReadingImage] = useState(false)
   async function attachImage(file?: File) {
-    if (!file || !snapshot.capabilities.includes('imageInput')) return
+    if (!file || readingImage || pending) return
+    if (!hasVision || working) {
+      setError(working ? '请等当前回合结束后再附图。' : '当前模型不支持图片，可切换至标有图片图标的模型。')
+      return
+    }
+    setError(null)
+    setReadingImage(true)
     try {
       const data = await prepareImage(file)
-      if (currentIdentity.current === identity) setPicture({ identity, data, name: file.name })
-    } catch (reason) { setError(reason instanceof Error ? reason.message : '无法读取图片。') }
+      if (currentIdentity.current === identity) {
+        setPicture({ identity, data, name: file.name })
+        focusPrompt()
+      }
+    } catch (reason) { if (currentIdentity.current === identity) setError(reason instanceof Error ? reason.message : '无法读取图片。') }
+    finally { setReadingImage(false) }
   }
   const [savedRefs, saveRefs] = useDraft('refs:' + identity)
   const references: ChatReference[] = (() => {
@@ -93,6 +135,7 @@ export function App() {
     } catch { return [] }
   })()
   function addReference(ref: ChatReference) {
+    if (!ref.line && !ref.snippet && !ref.comment && references.some(item => item.path === ref.path && !item.line && !item.snippet && !item.comment)) return true
     const next = JSON.stringify([...references, ref])
     if (next.length > 32000 || references.length >= 16) {
       setError('引用内容过多，请缩短选区或移除已有引用。')
@@ -100,14 +143,23 @@ export function App() {
       return false
     }
     saveRefs(next)
-    if (!ref.comment) { showChat(); requestAnimationFrame(() => prompt.current?.focus()) }
+    if (!ref.comment) { if (!split) showChat(); requestAnimationFrame(() => prompt.current?.focus()) }
     return true
   }
-  const messageText = [...(attachedImage ? ['[本轮图片：' + attachedImage.name + ']'] : []), ...references.map(ref => [referenceLabel(ref), ref.source, ref.snippet, ref.comment && '审阅意见：' + ref.comment].filter(Boolean).join('\n')), draft.trim()].filter(Boolean).join('\n\n')
+  const messageText = composePrompt(draft, references.map(ref => [referenceLabel(ref), ref.source, ref.snippet,
+    ref.comment && '审阅意见：' + ref.comment].filter(Boolean).join('\n')), attachedImage?.name)
   const working = snapshot.phase === 'running' || snapshot.phase === 'cancelling'
   const connecting = ['starting', 'recovering', 'stopping'].includes(snapshot.phase)
-  const canSend = snapshot.phase === 'ready' && snapshot.hasApiKey && !pending && !historyLoading && !!messageText
-  const canFollow = !attachedImage && snapshot.phase === 'running' && !snapshot.followUp && !pending && !!messageText
+  const workspaceReady = !!snapshot.cwd && !connecting && snapshot.phase !== 'disconnected'
+  const estimate = contextEstimate(snapshot.contextUsage, messageText)
+  const awaiting = !!snapshot.permissions.length || !!snapshot.interaction
+  const attentionLabel = snapshot.interaction?.kind === 'question' ? '等待回答' : snapshot.interaction ? '计划待审阅' : '待授权操作'
+  const empty = !historical && !turns.length && !history.messages.length && !historyLoading && !awaiting
+  const sendKey = preferences.sendKey === 'enter' ? 'Enter' : 'Ctrl+Enter'
+  // 先按 UTF-16 长度排除短消息，输入法每次更新时不重复编码整条草稿。
+  const tooLarge = messageText.length > 32000 || (messageText.length * 3 > MAX_PROMPT_BYTES && new TextEncoder().encode(messageText).length > MAX_PROMPT_BYTES)
+  const canSend = snapshot.phase === 'ready' && snapshot.hasApiKey && !pending && !historyLoading && !!messageText && !readingImage && (!attachedImage || hasVision) && !tooLarge && (!planOnly || supportsPlanning)
+  const canFollow = !attachedImage && snapshot.phase === 'running' && !snapshot.followUp && !pending && !!messageText && !tooLarge
   const locked = working || connecting || !!pending
 
   function navigate(next: string) {
@@ -129,6 +181,8 @@ export function App() {
   }
   function modelSettings() { setSettingsSection('models'); navigate('settings') }
   function latestMessage() {
+    beforeFind.current = null
+    finder.close()
     pageRequest.current++
     setPaging(false)
     setBrowsing(null)
@@ -136,9 +190,71 @@ export function App() {
     setShowLatest(false)
     messages.current?.scrollTo({ top: messages.current.scrollHeight, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
   }
-  function suggest(text: string) { setDraft(text); prompt.current?.focus() }
+  function focusApproval() {
+    if (!awaiting) return
+    if (panel === 'settings') leaveSettings()
+    if (!split) showChat()
+    latestMessage()
+    requestAnimationFrame(() => {
+      const card = document.querySelector<HTMLElement>('.interaction-card, .permission-card')
+      card?.focus({ preventScroll: true })
+      card?.scrollIntoView({ block: 'center', behavior: 'instant' })
+    })
+  }
+  function togglePlan() {
+    if (locked || !snapshot.cwd || (!supportsPlanning && !planOnly)) return
+    setPlanningFor(planOnly ? null : identity)
+    focusPrompt()
+  }
+  function suggest(text: string) {
+    const result = [draft.trimEnd(), text].filter(Boolean).join('\n\n')
+    if (result.length > 32000) { setError('草稿空间不足，请先缩短输入。'); return }
+    setDraft(result)
+    focusPrompt()
+  }
+  function focusPrompt(mention = false) {
+    if (panel === 'settings') leaveSettings()
+    if (!split) showChat()
+    requestAnimationFrame(() => {
+      if (mention) insertFile.current?.()
+      else prompt.current?.focus()
+    })
+  }
+  function openPicker(mode: PickerMode) {
+    if (!configuration || !snapshot.cwd) { modelSettings(); return }
+    if (panel === 'settings') leaveSettings()
+    if (!split) showChat()
+    setPicker(mode)
+  }
+  function openFind() {
+    if (!snapshot.sessionId) return
+    if (!finder.active) beforeFind.current = { identity, top: messages.current?.scrollTop ?? 0, follow: followOutput.current }
+    if (panel === 'settings') leaveSettings()
+    if (!split) showChat()
+    pageRequest.current++
+    setPaging(false)
+    finder.open()
+  }
+  function toggleSplit() {
+    if (!preview || !layout.wide) return
+    if (!showingPreview) setPreviewTab(tab => tab && { ...tab, visible: true })
+    if (showingPreview || !layout.split) layout.toggleSplit()
+  }
+  async function selectModel(selection: ModelSelection) {
+    if (locked || readingImage) return
+    if (attachedImage && !configuration?.providers.find(source => source.id === selection.provider)?.models
+      .find(item => item.value === selection.model)?.imageInput) {
+      setError('草稿中有图片。请先移除图片，或选择支持图片的模型。')
+      return
+    }
+    const result = await run('model', () => window.dcode.selectModel(selection))
+    if (!result) return
+    setConfiguration(result.settings)
+    if (result.connectionError) setError(result.connectionError)
+    else requestAnimationFrame(() => prompt.current?.focus())
+  }
 
-  useEffect(() => { setPreviewTab(null) }, [identity])
+  useEffect(() => { setPreviewTab(null); setPicker(null) }, [identity])
 
   useEffect(() => {
     if (!window.dcode) { setError('请通过 Electron 启动桌面程序，而非直接打开 HTML。'); return }
@@ -191,26 +307,28 @@ export function App() {
   }, [preferences.theme])
 
   useEffect(() => {
-    const identity = `${snapshot.cwd}:${snapshot.sessionId}`
-    if (loadedHistory.current === identity || connecting) return
+    if (loadedHistory.current === identity || !workspaceReady) return
     setHistory({ messages: [], truncated: false })
-    if (!snapshot.sessionId) { setHistoryLoading(false); return }
+    const sessionId = snapshot.sessionId
+    if (!sessionId) { setHistoryLoading(false); return }
     let active = true
     setHistoryLoading(true)
-    void unwrap(window.dcode.getSessionHistory(snapshot.sessionId)).then((value) => {
+    void readWhenReady(() => unwrap(window.dcode.getSessionHistory(sessionId)), () => active).then((value) => {
       if (active) { loadedHistory.current = identity; setHistory(value) }
     }).catch((reason: Error) => { if (active) setError(reason.message) })
       .finally(() => { if (active) setHistoryLoading(false) })
     return () => { active = false }
-  }, [snapshot.cwd, snapshot.sessionId, connecting])
+  }, [identity, workspaceReady])
 
   useEffect(() => {
-    if (!snapshot.cwd || connecting) return
-    void unwrap(window.dcode.watchWorkspace(true)).catch((reason: Error) => setError(reason.message))
+    if (!workspaceReady) return
+    let active = true
+    void readWhenReady(() => unwrap(window.dcode.watchWorkspace(true)), () => active)
+      .catch((reason: Error) => { if (active) setError(reason.message) })
     const refresh = () => setRevision((value) => value + 1)
     window.addEventListener('focus', refresh)
-    return () => { window.removeEventListener('focus', refresh) }
-  }, [snapshot.cwd, connecting])
+    return () => { active = false; window.removeEventListener('focus', refresh) }
+  }, [snapshot.cwd, workspaceReady])
 
   useEffect(() => { followOutput.current = true; setShowLatest(false) }, [identity])
   useEffect(() => {
@@ -227,15 +345,8 @@ export function App() {
   }, [])
   useLayoutEffect(() => {
     const element = messages.current
-    if (element && followOutput.current) element.scrollTop = element.scrollHeight
-  }, [turns, history, historical, snapshot.permissions.length, showingPreview, panel])
-  useLayoutEffect(() => {
-    const element = prompt.current
-    if (!element) return
-    element.style.height = 'auto'
-    element.style.height = `${Math.min(element.scrollHeight, 180)}px`
-  }, [draft, showingPreview, panel])
-
+    if (element && !historical && followOutput.current) element.scrollTop = element.scrollHeight
+  }, [turns, history, historical?.page, snapshot.permissions.length, snapshot.interaction?.hostCallId, showingPreview, panel])
   async function run<T>(key: string, operation: () => Promise<Result<T>>): Promise<T | undefined> {
     setPending(key)
     setError(null)
@@ -256,11 +367,16 @@ export function App() {
     if (!canSend && !canFollow) return
     followOutput.current = true
     setShowLatest(false)
-    const result = await run('send', () => window.dcode.sendPrompt(messageText, canFollow && snapshot.activeRequestId ? { mode, requestId: snapshot.activeRequestId } : undefined, attachedImage?.data))
-    if (result) { latestMessage(); setPicture(null); saveRefs(''); setDraft(''); prompt.current?.focus() }
+    const result = await run('send', () => window.dcode.sendPrompt(messageText, canFollow && snapshot.activeRequestId ? { mode, requestId: snapshot.activeRequestId } : undefined, attachedImage?.data, !canFollow && planOnly ? true : undefined))
+    if (result && currentIdentity.current === identity) {
+      latestMessage(); setPicture(null); saveRefs(''); setDraft('')
+      requestAnimationFrame(() => prompt.current?.focus())
+    }
   }
 
   async function readPage(id: string, target?: string | HistoryCursor, query?: string) {
+    beforeFind.current = null
+    finder.close()
     const request = ++pageRequest.current
     setPaging(true)
     try {
@@ -275,12 +391,26 @@ export function App() {
   }
 
   useLayoutEffect(() => {
+    const saved = beforeFind.current
+    if (!finder.active && saved) {
+      beforeFind.current = null
+      if (saved.identity === identity && messages.current) {
+        followOutput.current = saved.follow
+        setShowLatest(!saved.follow && !historical)
+        messages.current.scrollTop = saved.follow ? messages.current.scrollHeight : saved.top
+        return
+      }
+    }
     if (!historical || !messages.current) return
+    followOutput.current = false
+    setShowLatest(false)
     messages.current.scrollTop = 0
     messages.current.querySelector('mark')?.scrollIntoView({ block: 'center' })
-  }, [historical])
+  }, [historical?.page, finder.active, identity])
 
   async function selectSession(id: string | null, target?: string, query?: string) {
+    beforeFind.current = null
+    finder.close()
     pageRequest.current++
     setPaging(false)
     setBrowsing(null)
@@ -297,10 +427,38 @@ export function App() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.isComposing || palette) return
+      if (event.defaultPrevented || event.isComposing || palette || picker || document.querySelector('dialog[open], [role="menu"]')) return
       const modifier = event.ctrlKey || event.metaKey
       const key = event.key.toLowerCase()
-      if (modifier && event.code === 'Backquote' && snapshot.sessionId) { event.preventDefault(); toggleTerminal(); return }
+      if (modifier && event.shiftKey && key === 'a' && awaiting) {
+        event.preventDefault(); focusApproval(); return
+      }
+      if (modifier && event.shiftKey && key === 'l') { event.preventDefault(); togglePlan(); return }
+      if (modifier && key === 'l' && snapshot.cwd) { event.preventDefault(); focusPrompt(); return }
+      if (modifier && key === 'f' && snapshot.cwd) {
+        event.preventDefault()
+        if (!event.shiftKey) openFind()
+        else {
+          navigate('sessions')
+          requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.session-search input')?.select())
+        }
+        return
+      }
+      if (finder.active && (event.key === 'F3' || modifier && !event.shiftKey && key === 'g')) {
+        event.preventDefault(); finder.move(event.shiftKey ? -1 : 1); return
+      }
+      if (finder.active && event.key === 'Escape') { event.preventDefault(); finder.close(); focusPrompt(); return }
+      if (modifier && key === ',') { event.preventDefault(); navigate('settings'); return }
+      if (modifier && key === '/') { event.preventDefault(); setSettingsSection('shortcuts'); navigate('settings'); return }
+      if (modifier && key === 'o') { event.preventDefault(); if (!locked) void run('choose', () => window.dcode.chooseWorkspace()); return }
+      if (!modifier && event.altKey && key === 'm') { event.preventDefault(); openPicker('model'); return }
+      if (modifier && event.shiftKey && key === 'm') { event.preventDefault(); openPicker('effort'); return }
+      if (modifier && event.shiftKey && key === 'e') { event.preventDefault(); navigate('files'); return }
+      if (modifier && event.shiftKey && key === 'b') { event.preventDefault(); toggleSplit(); return }
+      if (modifier && event.altKey && key === 'b' && preview) {
+        event.preventDefault(); setPreviewTab(tab => tab && { ...tab, visible: !tab.visible }); return
+      }
+      if (modifier && (event.code === 'Backquote' || key === 'j') && snapshot.sessionId) { event.preventDefault(); toggleTerminal(); return }
       if (modifier && key === 'b') { event.preventDefault(); layout.toggle(); return }
       if (modifier && (key === 'k' || key === 'p')) {
         event.preventDefault(); setPalette(key === 'p' && !event.shiftKey ? 'files' : 'commands'); return
@@ -310,13 +468,16 @@ export function App() {
         if (snapshot.cwd && !locked) void run('new-session', async () => { await selectSession(null); return { ok: true, value: undefined } })
         return
       }
-      if (modifier && event.shiftKey && key === 'r') { event.preventDefault(); navigate('review'); return }
-      if (event.altKey && ['ArrowUp', 'ArrowDown'].includes(event.key) && snapshot.cwd && !locked) {
+      if (modifier && event.shiftKey && (key === 'r' || key === 'g')) { event.preventDefault(); navigate('review'); return }
+      const step = event.altKey && ['ArrowUp', 'ArrowDown'].includes(event.key) ? (event.key === 'ArrowUp' ? -1 : 1)
+        : modifier && event.key === 'Tab' ? (event.shiftKey ? -1 : 1) : 0
+      const ordinal = modifier && !event.shiftKey && /^[1-9]$/.test(key) ? Number(key) : 0
+      if ((step || ordinal) && snapshot.cwd && !locked) {
         event.preventDefault()
         void run('switch-session', async () => {
           const listing = await unwrap(window.dcode.listSessions(false))
           const index = listing.sessions.findIndex((session) => session.id === snapshot.sessionId)
-          const next = listing.sessions[index + (event.key === 'ArrowUp' ? -1 : 1)]
+          const next = listing.sessions[ordinal ? ordinal - 1 : (index + step + listing.sessions.length) % listing.sessions.length]
           if (next) await selectSession(next.id)
           return { ok: true, value: undefined }
         })
@@ -324,6 +485,7 @@ export function App() {
       }
       if (event.key === 'Escape' && panel === 'settings') { event.preventDefault(); leaveSettings(); return }
       if (event.key === 'Escape' && showingPreview) { event.preventDefault(); closePreview(); return }
+      if (event.key === 'Escape' && awaiting) { event.preventDefault(); focusApproval(); return }
       if (event.key === 'Escape' && snapshot.phase === 'running' && !pending) {
         event.preventDefault()
         void run('cancel', () => window.dcode.cancelTurn())
@@ -331,7 +493,7 @@ export function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [snapshot.phase, snapshot.cwd, snapshot.sessionId, pending, palette, showingPreview, locked, panel, terminalSession, identity])
+  }, [snapshot.phase, awaiting, snapshot.cwd, snapshot.sessionId, planOnly, supportsPlanning, pending, palette, picker, configuration, showingPreview, locked, panel, terminalSession, identity, finder.active, finder.count, finder.index, preview, layout.wide, layout.split])
 
   function forkButton(target?: string) {
     if (!target || !snapshot.sessionId) return null
@@ -344,12 +506,21 @@ export function App() {
   }
 
   const commands: DesktopCommand[] = [
+    { id: 'model', label: '切换模型', shortcut: 'Alt+M', run: () => openPicker('model') },
+    { id: 'find', label: '在当前会话中查找', shortcut: 'Ctrl+F', disabled: !snapshot.sessionId, run: openFind },
+    { id: 'split', label: '切换对话与文件分屏', shortcut: 'Ctrl+Shift+B', disabled: !preview || !layout.wide, run: toggleSplit },
+    { id: 'approval', label: '查看' + attentionLabel, shortcut: 'Ctrl+Shift+A', disabled: !awaiting, run: focusApproval },
+    { id: 'plan', label: planOnly ? '退出只读规划，恢复逐次审批' : '开启只读规划', shortcut: 'Ctrl+Shift+L', disabled: locked || !snapshot.cwd || (!supportsPlanning && !planOnly), run: togglePlan },
+    { id: 'effort', label: '调整推理强度', shortcut: 'Ctrl+Shift+M', disabled: !snapshot.cwd || !model?.efforts.length, run: () => openPicker('effort') },
+    { id: 'context', label: '查看上下文用量与窗口', disabled: !snapshot.cwd, run: () => openPicker('context') },
+    { id: 'focus', label: '聚焦消息输入框', shortcut: 'Ctrl+L', disabled: !snapshot.cwd, run: () => focusPrompt() },
+    { id: 'mention', label: '引用项目文件', shortcut: '@', disabled: !snapshot.cwd, run: () => focusPrompt(true) },
     { id: 'terminal', label: '显示或隐藏项目终端', shortcut: 'Ctrl+`', disabled: !snapshot.sessionId, run: toggleTerminal },
     { id: 'manage-worktrees', label: '管理并行工作树', disabled: !snapshot.cwd || locked, run: () => setWorktreeDialog(snapshot.cwd) },
     { id: 'worktree', label: '从当前提交新建并行工作树窗口', disabled: !snapshot.cwd || connecting,
       run: async () => { await unwrap(window.dcode.openWorktree()) } },
     { id: 'rules', label: '查看本次会话加载的规则文件', disabled: !snapshot.cwd, run: () => openDocument({ title: '会话规则', text: snapshot.memorySources?.join('\n') || '当前会话没有报告已加载的规则文件。' }) },
-    { id: 'project', label: '打开项目文件夹', run: async () => { await unwrap(window.dcode.chooseWorkspace()) }, disabled: locked },
+    { id: 'project', label: '打开项目文件夹', shortcut: 'Ctrl+O', run: async () => { await unwrap(window.dcode.chooseWorkspace()) }, disabled: locked },
     { id: 'new', label: '新建会话', shortcut: 'Ctrl+N', run: () => selectSession(null), disabled: locked || !snapshot.cwd },
     { id: 'reconnect', label: '重新连接当前会话', run: async () => { await unwrap(window.dcode.reconnect()) }, disabled: locked || !snapshot.cwd },
     { id: 'cancel', label: '停止当前回合', shortcut: 'Esc', run: async () => { await unwrap(window.dcode.cancelTurn()) }, disabled: snapshot.phase !== 'running' },
@@ -361,10 +532,13 @@ export function App() {
   return (
     <div className={`workspace-shell ${layout.collapsed ? 'sidebar-collapsed' : ''} ${layout.dragging ? 'resizing' : ''}`} style={{ '--sidebar-width': `${layout.width}px` } as CSSProperties}>
       <header className="app-toolbar">
-        <div className="brand"><span className="brand-mark">D</span><strong>DCODE</strong><span className="brand-separator" /><span className="toolbar-project">{snapshot.cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? '工作台'}</span></div>
+        <div className="brand"><DcodeMark size={24} /><strong>DCODE</strong></div>
         <button className="command-trigger" aria-label="打开命令面板" onClick={() => setPalette('commands')}><Icon name="search" size={15} /><span>搜索命令或快速操作</span><kbd>Ctrl K</kbd></button>
         <div className="toolbar-actions"><button className="icon-button" aria-label="切换侧栏" aria-expanded={!layout.collapsed} title="切换侧栏 Ctrl+B" onClick={layout.toggle}><Icon name="sidebar" /></button></div>
       </header>
+      {picker && configuration && <ModelPicker key={picker} mode={picker} snapshot={snapshot} estimate={estimate} settings={configuration}
+        hasHistory={!!(turns.length || history.messages.length)}
+        locked={locked || readingImage} close={() => setPicker(null)} manage={modelSettings} choose={value => void selectModel(value)} />}
       {worktreeDialog && worktreeDialog === snapshot.cwd && <WorktreeDialog close={() => setWorktreeDialog(null)} />}
       {palette && <CommandPalette key={`${palette}:${snapshot.cwd}`} mode={palette} commands={commands} cwd={snapshot.cwd} close={() => setPalette(null)} open={openDocument} />}
       <nav className="activity-bar" aria-label="工作台导航">
@@ -394,21 +568,33 @@ export function App() {
       <main className="main-area">
         {panel === 'settings' && <SettingsPage section={settingsSection} locked={locked} saved={refreshConfiguration} preferences={preferences} update={async (patch) => setPreferences(await unwrap(window.dcode.updateSettings(patch)))} close={leaveSettings} />}
         <div className="editor-surface" hidden={panel === 'settings'}>
-        <div className="editor-tabs" role="group" aria-label="工作区标签"><button ref={chatTab} aria-pressed={!showingPreview} className={!showingPreview ? 'active' : ''} onClick={showChat}>项目对话{showingPreview && references.length ? ` · ${references.length} 条引用` : ''}{snapshot.permissions.length ? ` · ${snapshot.permissions.length} 项待授权` : ''}</button>
+        <div className="editor-tabs" role="group" aria-label="工作区标签">
+          <button ref={chatTab} aria-pressed={!showingPreview} className={'chat-tab' + (!showingPreview ? ' active' : '')} onClick={showChat}>
+            <Icon name="chat" size={16} /><span className="truncate">{!snapshot.cwd ? '开始使用' : empty ? '新会话' : '项目对话'}{showingPreview && references.length ? ` · ${references.length} 条引用` : ''}{awaiting ? ' · ' + attentionLabel : ''}</span>
+          </button>
           {preview && <div className={`editor-tab ${showingPreview ? 'active' : ''}`}><button className="preview-trigger" title={preview.title} aria-pressed={showingPreview}
             onClick={() => setPreviewTab(tab => tab && { ...tab, visible: true })}><Icon name={preview.diff ? 'git' : preview.review ? 'review' : 'files'} size={14} /><span className="truncate">{preview.filePath?.split('/').at(-1) ?? preview.title}</span></button>
             <button className="icon-button" title="关闭预览" aria-label="关闭预览" onClick={closePreview}><Icon name="close" size={14} /></button></div>}
+          <div className="tab-actions">
+            {awaiting && <button className="icon-button pending-approval" aria-label={'查看' + attentionLabel} title={'查看' + attentionLabel + ' Ctrl+Shift+A'} onClick={focusApproval}><Icon name={snapshot.interaction ? 'chat' : 'shield'} size={17} /></button>}
+            {snapshot.sessionId && <button className="icon-button" title="查找当前会话 Ctrl+F" aria-label="查找会话内容" aria-pressed={finder.active} onClick={() => finder.active ? finder.close() : openFind()}><Icon name="search" size={16} /></button>}
+            {preview && <button className="icon-button" title={layout.wide ? '切换分屏 Ctrl+Shift+B' : '加宽窗口或收起侧栏后可分屏'} disabled={!layout.wide} aria-label="切换分屏" aria-pressed={split} onClick={toggleSplit}><Icon name="split" size={16} /></button>}
+            <button className="icon-button" title="项目终端 Ctrl+`" aria-label="项目终端" disabled={!snapshot.sessionId} aria-pressed={terminalSession === identity && terminalVisible} onClick={toggleTerminal}><Icon name="terminal" size={17} /></button>
           <button className="new-conversation icon-button" aria-label="新建项目对话" title="新建会话 Ctrl+N" disabled={locked || !snapshot.cwd} onClick={() => void run('new-session', async () => { await selectSession(null); return { ok: true, value: undefined } })}><Icon name="plus" size={17} /></button></div>
+        </div>
+        <OpenProjectLink.Provider value={snapshot.cwd ? openLink : null}>
+        <div ref={layout.body} className={'editor-body' + (split ? ' split' : '')}
+          style={split ? { '--chat-width': layout.chatWidth + 'px' } as CSSProperties : undefined}>
+        {split && <div role="separator" aria-label="调整对话与预览宽度" aria-orientation="vertical" tabIndex={0}
+          title="拖动或按左右键调整宽度，双击或按 Enter 恢复等宽" className="split-resizer" {...layout.divider} />}
         {preview && <div className="preview-surface" hidden={!showingPreview}>{preview.review ? <ReviewEditor addReference={addReference} key={preview.review.checkpointId} {...preview.review} locked={locked} revision={revision} />
-          : <DocumentView addReference={addReference} key={preview.title} document={preview} revision={revision} />}</div>}
-        <div className="conversation" hidden={showingPreview}>
-        <header className="conversation-header">
-          <div><h1>{snapshot.cwd ? '项目对话' : '开始使用 DCODE'}</h1>
-          </div>
-          <span className={`status status-${snapshot.phase}`} role="status">{PHASE_LABELS[snapshot.phase]}</span>
-        </header>
+          : <DocumentView addReference={addReference} key={preview.title} document={preview} revision={revision}
+              attach={file => { if (!split) showChat(); void attachImage(file) }}
+              attachDisabled={!hasVision ? '当前模型不支持图片' : locked || readingImage ? '请稍后附图' : undefined} />}</div>}
+        <div className={'conversation' + (empty ? ' is-new' : '')} hidden={showingPreview && !split}>
+        {finder.bar}
         <div className="notices">
-          {historical && <div className="notice history-hit"><span>{historical.hit ? '搜索命中 · ' + (historical.query ?? '') : '正在浏览会话历史'}</span><button onClick={latestMessage}>返回最新对话</button></div>}
+          {historical && !finder.hit && <div className="notice history-hit"><span>{historical.hit ? '搜索命中 · ' + (historical.query ?? '') : '正在浏览会话历史'}</span><button onClick={latestMessage}>返回最新对话</button></div>}
           {error && <div className="notice error" role="alert"><Icon name="info" size={16} /><span>{error}</span><button className="icon-button" aria-label="关闭提示" onClick={() => setError(null)}><Icon name="close" size={14} /></button></div>}
           {snapshot.error && <div className="notice error" role="alert"><strong>{snapshot.error.code}</strong>：{snapshot.error.message}
             {snapshot.phase === 'ready' && ' 会话进程已重新连接，请检查上一轮后手动继续。'}
@@ -433,52 +619,53 @@ export function App() {
             const content = range ? <>{message.text.slice(0, range[0])}<mark>{message.text.slice(range[0], range[1])}</mark>{message.text.slice(range[1])}</> : message.text
             return message.tool ? <details open={range ? true : undefined} className={'tool-card history-tool' + (message.failed ? ' failed' : '')} key={message.id + ':' + message.offset}>
               <summary><Icon name="terminal" size={16} />{message.role === 'tool' ? '工具结果 · ' : ''}{message.tool}{message.continued && ' · 分段'}</summary><pre>{content}</pre>{message.role === 'assistant' && forkButton(message.id)}</details>
-              : <div key={message.id + ':' + message.offset} className={'message ' + message.role}><div className="message-label">{message.role === 'user' ? '你' : 'DCODE'}{message.continued && ' · 分段'}{forkButton(message.id)}<CopyButton text={message.text} label="复制消息" compact /></div>
-                {message.role === 'user' || range ? <p className="preserve">{content}</p> : <Markdown text={message.text} />}</div>
+              : <div key={message.id + ':' + message.offset} className={'message ' + message.role}><div className="message-label">{message.role === 'user' ? '你' : <><DcodeMark size={19} />DCODE</>}{message.continued && ' · 分段'}{forkButton(message.id)}<CopyButton text={message.text} label="复制消息" compact /></div>
+                {range ? <p className="preserve">{content}</p> : message.role === 'user' ? <UserPrompt text={message.text} /> : <Markdown text={message.text} />}</div>
           })}
           {visibleHistory.after && <button className="history-page" disabled={paging} onClick={() => void readPage(snapshot.sessionId!, visibleHistory.after!)}>下一页 · 更新的记录</button>}
-          {turns.length === 0 && !history.messages.length && !historyLoading && <div className="welcome">
-            <div className="welcome-mark"><Icon name="terminal" size={30} /></div>
-            <h2>{snapshot.cwd ? '今天，想完成什么？' : '从一个项目开始。'}</h2>
-            <p>{snapshot.cwd ? '把想法、问题或待办交给 DCODE。' : '打开你的项目，让代码、对话和每一次改动都有上下文。'}</p>
-            {snapshot.cwd ? <div className="suggestions">{([
-              ['files', '了解这个项目', '梳理结构与关键模块', '请梳理这个项目的目录结构、技术栈和核心模块，并说明如何运行。'],
-              ['terminal', '一起排查问题', '找到原因与修复方向', '请先检查项目结构和现有测试，帮我排查当前可能存在的问题。'],
-              ['git', '检查当前改动', '审阅差异与潜在风险', '请审阅当前 Git 更改，检查潜在问题并给出修改建议。'],
-            ] as const).map(([icon, title, detail, text]) => <button key={title} onClick={() => suggest(text)}><Icon name={icon} size={20} /><strong>{title}</strong><span>{detail}</span><Icon name="right" size={14} /></button>)}</div>
-              : <div className="setup-guide"><button className="primary" disabled={locked} onClick={() => void run('choose', () => window.dcode.chooseWorkspace())}><Icon name="projects" size={18} />打开项目文件夹</button><button className="text-button" onClick={modelSettings}><Icon name="bolt" size={16} />{configuration?.providers.find((item) => item.id === configuration.provider)?.hasApiKey ? '管理模型连接' : '配置模型连接'}<Icon name="right" size={14} /></button></div>}
-          </div>}
-          {!historical && turns.map((turn) => <article className="turn" key={turn.requestId}>
-            <div className="message user"><div className="message-label">你{forkButton(turn.userId)}<CopyButton text={turn.prompt} label="复制消息" compact /></div><p className="preserve">{turn.prompt}</p></div>
-            <div className="message assistant"><div className="message-label"><span className="assistant-mark">D</span>DCODE{turn.status === 'running' && <span className="working-label"><i />正在处理</span>}{forkButton(turn.answerId)}{turn.text && <CopyButton text={turn.text} label="复制回复" compact />}</div>
-              {turn.guidance?.map((item, index) => <div key={index}>{item.priorAnswer && <Markdown text={item.priorAnswer} />}<p className="inline-notice preserve">已补充要求 · {item.text}</p></div>)}
-              {turn.reasoning && <details><summary>推理过程</summary><pre>{turn.reasoning}</pre></details>}
-              {!!turn.tools.length && <div className="tool-list">{turn.tools.map((tool) => <details className={`tool-card ${tool.failed ? 'failed' : ''}`} key={tool.id}><summary><Icon name="terminal" size={16} /><span>{tool.summary}</span><Icon name="chevron" size={14} /></summary><pre>{tool.output || tool.summary}</pre></details>)}</div>}
-              {turn.text ? <Markdown text={turn.text} /> : turn.status === 'running' ? <div className="thinking-dots" role="status" aria-label="等待模型响应"><i /><i /><i /></div> : <p className="muted small">本轮没有文本输出。</p>}
-              {turn.error && <p className="failed" role="alert">{turn.error}</p>}
-              {turn.status !== 'running' && <p className="muted small">{turn.status === 'aborted' ? '已停止' : turn.status === 'error' ? '已中断' : '本轮完成'}
-                {turn.costUsd !== undefined && ` · $${turn.costUsd.toFixed(4)}`}</p>}
-            </div>
-          </article>)}
-          {snapshot.permissions.map((card) => <section className="permission-card" key={card.permissionId} aria-label="权限确认">
-            <div className="message-label"><Icon name="shield" size={17} />需要你的授权<span className="permission-tool">{card.request.toolName}</span></div>
-            <h3>{card.request.title}</h3>
-            {card.request.preview && <pre>{card.request.preview}</pre>}
-            <div className="permission-actions">
-              <button className="primary" disabled={!!pending || snapshot.phase !== 'running'}
-                onClick={() => void run(card.permissionId, () => window.dcode.respondPermission(card.permissionId, 'allow_once'))}>允许一次</button>
-              <button disabled={!!pending || snapshot.phase !== 'running'}
-                onClick={() => void run(card.permissionId, () => window.dcode.respondPermission(card.permissionId, 'deny'))}>拒绝</button>
-            </div>
-          </section>)}
+          {!historical && turns.map(turn => <Turn key={turn.requestId} turn={turn} fork={forkButton} suggest={suggest}
+            waiting={awaiting && turn.requestId === snapshot.activeRequestId ? attentionLabel : undefined}
+            canImplement={turn === turns.at(-1) && !locked && !draft && !references.length && !attachedImage}
+            implement={() => { setPlanningFor(null); suggest('请按刚才的计划逐步实施，完成后运行相关验证。') }}
+            usage={() => navigate('usage')} reviewAll={() => navigate('review')} review={(path, checkpointId) => {
+              if (snapshot.sessionId) openDocument({ title: path + ' · 审阅', text: '', review: { sessionId: snapshot.sessionId, checkpointId } })
+            }} />)}
+          {snapshot.interaction && <InteractionCard card={snapshot.interaction} key={snapshot.interaction.hostCallId}
+            sideBySide={reviewingPlan} openPlan={(title, text) => reviewingPlan ? showChat() : openDocument({ title, text, markdown: true })}
+            disabled={!!pending || snapshot.phase !== 'running'}
+            respond={reply => { const { hostCallId } = snapshot.interaction!; void run(hostCallId, () => window.dcode.respondInteraction(hostCallId, reply)) }} />}
+          {snapshot.permissions.map(card => <Approval key={card.permissionId} request={card.request}
+            disabled={!!pending || snapshot.phase !== 'running'}
+            decide={choice => void run(card.permissionId, () => window.dcode.respondPermission(card.permissionId, choice))} />)}
           </div>
         </section>
         <div className="scroll-control">{showLatest && <button className="jump-latest" onClick={latestMessage}><Icon name="down" size={15} />最新消息</button>}</div>
 
-        <form className="composer" onSubmit={(event) => void send(event)}>
+        {empty && <div className="welcome">
+          <DcodeMark size={44} />
+          <h2>{snapshot.cwd ? '今天想完成什么？' : '打开项目，开始编程'}</h2>
+          {snapshot.cwd ? <span className="welcome-project" title={snapshot.cwd}><Icon name="projects" size={15} /><span className="truncate">{projectName}</span></span>
+            : <><p>选择本地文件夹，和 DCODE 一起读代码、排查问题、审阅改动。</p>
+              <div className="setup-guide"><button className="primary" disabled={locked} onClick={() => void run('choose', () => window.dcode.chooseWorkspace())}><Icon name="projects" size={17} />打开项目文件夹</button>
+                <button className="text-button" onClick={modelSettings}><Icon name="settings" size={16} />{configuration?.providers.find(item => item.id === configuration.provider)?.hasApiKey ? '管理模型连接' : '配置模型连接'}</button>
+              </div></>}
+        </div>}
+        <form className="composer" hidden={!snapshot.cwd} onSubmit={event => void send(event)}
+          onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
+          onDrop={event => {
+            if (!event.dataTransfer.types.includes('Files')) return
+            event.preventDefault()
+            const file = event.dataTransfer.files[0]
+            if (event.dataTransfer.files.length === 1 && file?.type.startsWith('image/')) void attachImage(file)
+            else setError('一次可拖入一张图片。引用项目文件请在输入框中键入 @。')
+          }}>
           <label className="sr-only" htmlFor="prompt">给 DCODE 的消息</label>
           <div className={`composer-box ${working ? 'is-working' : ''}`}>
-          {attachedImage && <div className="pending-follow">{attachedImage.name}<button type="button" onClick={() => setPicture(null)}>移除图片</button></div>}
+          {planOnly && <div className="planning-note" role="status"><Icon name="review" size={15} />
+            <span>{supportsPlanning ? '只读规划 · 仅阅读和检索，不执行写入或命令' : '当前内核不支持只读规划，本条消息无法发送'}</span>
+            <button type="button" disabled={locked} onClick={togglePlan}>退出规划</button></div>}
+          {readingImage && <div className="pending-follow" role="status">正在处理图片…</div>}
+          {attachedImage && <ImageAttachment name={attachedImage.name} data={attachedImage.data} remove={() => setPicture(null)} disabled={!!pending || readingImage} />}
           {snapshot.followUp && <div className="pending-follow"><span className="truncate" title={snapshot.followUp.text}>{({ queue: '下轮待发', steer: '等待下一步采用', unsent: '未发送' })[snapshot.followUp.mode]} · {snapshot.followUp.text}</span>
             {snapshot.followUp.mode !== 'steer' && <button type="button" disabled={!!pending} onClick={async () => {
               const item = snapshot.followUp!
@@ -491,35 +678,50 @@ export function App() {
               ? { title: referenceLabel(ref), text: [ref.source, ref.snippet, ref.comment].filter(Boolean).join('\n\n') }
               : { ...filePreview(ref.path), revealLine: ref.line })}>{ref.comment ? '评论 · ' : ''}{referenceLabel(ref)}</button>
             <button type="button" aria-label={'移除引用 ' + ref.path} onClick={() => saveRefs(JSON.stringify(references.filter((_, i) => i !== index)))}>×</button></span>)}</div>}
-          <textarea ref={prompt} id="prompt" value={draft} maxLength={32_000} rows={2} disabled={pending === 'send'}
-            placeholder={snapshot.cwd ? '描述你想完成的任务…' : '请先选择项目文件夹'}
-            onPaste={event => {
-              const image = Array.from(event.clipboardData.files).find(file => file.type.startsWith('image/'))
-              if (image && snapshot.capabilities.includes('imageInput') && !working) { event.preventDefault(); void attachImage(image) }
-            }}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing
-                && (preferences.sendKey === 'enter' || event.ctrlKey || event.metaKey)) {
-                event.preventDefault()
-                void send()
-              }
-            }} />
-          <div className="composer-actions"><button type="button" className="model-trigger" onClick={modelSettings}><Icon name="bolt" size={14} /><span>{snapshot.model ?? configuration?.model ?? '配置模型'}</span><Icon name="chevron" size={12} /></button>{snapshot.capabilities.includes('imageInput') && <><input type="file" ref={imagePicker} hidden accept="image/png,image/jpeg,image/webp" onChange={event => { void attachImage(event.target.files?.[0]); event.target.value = '' }} /><button type="button" disabled={locked} onClick={() => imagePicker.current?.click()}>附图</button></>}<span className="composer-hint">{preferences.sendKey === 'enter' ? 'Enter' : 'Ctrl / ⌘ + Enter'} 发送</span>
-            {snapshot.phase === 'running' && <><button type="submit" disabled={!canFollow}>排到下轮</button>
-              {snapshot.capabilities.includes('steer') && <button type="button" disabled={!canFollow} onClick={() => void send(undefined, 'steer')}>补充本轮</button>}</>}
+          <PromptInput key={identity} prompt={prompt} mention={insertFile} commands={commands} draft={draft} change={setDraft} disabled={pending === 'send' || pending === 'withdraw'}
+            restore={!references.length && !attachedImage && !working ? restorable : undefined}
+            modEnter={preferences.sendKey === 'mod-enter'} working={working} report={setError} submit={() => void send()}
+            attach={file => void attachImage(file)} reference={path => addReference({ path })} />
+          <div className="composer-actions">
+            <button type="button" className="icon-button" title="引用项目文件 @" aria-label="引用项目文件" onClick={() => focusPrompt(true)}><Icon name="at" size={18} /></button>
+            {hasVision && <><input type="file" ref={imagePicker} hidden accept="image/png,image/jpeg,image/webp" onChange={event => { void attachImage(event.target.files?.[0]); event.target.value = '' }} />
+              <button type="button" className="icon-button" title="添加图片，也可粘贴或拖入" aria-label="添加图片" disabled={locked || readingImage} onClick={() => imagePicker.current?.click()}><Icon name="image" size={18} /></button></>}
+            <div className="composer-divider" />
+            <button type="button" className="model-trigger" data-picker="model" aria-haspopup="dialog" title="切换模型 Alt+M"
+              onClick={() => openPicker('model')}><span className="truncate">{pending === 'model' ? '切换中…' : snapshot.model ?? configuration?.model ?? '配置模型'}</span><Icon name="chevron" size={13} /></button>
+            {effort && <button type="button" className="effort-trigger" title={'推理强度 · ' + effort + ' Ctrl+Shift+M'} data-picker="effort" aria-haspopup="dialog"
+              onClick={() => openPicker('effort')}><Icon name="effort" size={16} />{EFFORT_NAMES[effort]}<Icon name="chevron" size={13} /></button>}
+            <span className="action-space" />
+            <ContextGauge estimate={estimate} disabled={!configuration} open={() => openPicker('context')} />
+            {snapshot.phase === 'running' && <><button className="follow-action" type="submit" disabled={!canFollow}>排到下轮</button>
+              {snapshot.capabilities.includes('steer') && <button className="follow-action" type="button" disabled={!canFollow} onClick={() => void send(undefined, 'steer')}>补充本轮</button>}</>}
             {working ? <button type="button" className="stop-button" aria-label="停止回合" title="停止回合 Esc" disabled={!!pending || snapshot.phase === 'cancelling'}
               onClick={() => void run('cancel', () => window.dcode.cancelTurn())}><Icon name={snapshot.phase === 'cancelling' ? 'refresh' : 'stop'} size={17} className={snapshot.phase === 'cancelling' ? 'spin' : ''} /></button>
-              : <button type="submit" className="primary send-button" aria-label="发送消息" title={!snapshot.cwd ? '请先打开项目' : !snapshot.hasApiKey ? '请先配置模型连接' : '发送消息'} disabled={!canSend}><Icon name="arrow" size={19} /></button>}
-          </div></div><div className="composer-footnote"><span><Icon name="shield" size={12} />文件写入与命令执行需授权</span><span>Shift+Enter 换行</span></div>
+              : <button type="submit" className="primary send-button" aria-label="发送消息" title={!snapshot.cwd ? '请先打开项目' : !snapshot.hasApiKey ? '请先配置模型连接' : sendKey + ' 发送'} disabled={!canSend}><Icon name="arrow" size={19} /></button>}
+          </div></div>
+          {tooLarge && <p className="inline-error" role="alert">消息和引用合计不能超过 32,000 个字符或 64 KiB，请缩短正文或移除部分引用。</p>}
+          {empty && !draft && !references.length && !attachedImage ? <div className="suggestions">{([
+            ['files', '了解项目', '请梳理这个项目的目录结构、技术栈和核心模块，并说明如何运行。'],
+            ['terminal', '排查问题', '请先检查项目结构和现有测试，帮我排查当前可能存在的问题。'],
+            ['git', '审阅改动', '请审阅当前 Git 更改，检查潜在问题并给出修改建议。'],
+          ] as const).map(([icon, title, text]) => <button type="button" key={title} onClick={() => suggest(text)}><Icon name={icon} size={15} />{title}</button>)}</div>
+            : <div className="composer-footnote"><span>{working && !snapshot.followUp ? '可继续输入补充要求' : '@ 引用文件　/ 快捷命令'}</span><span>{sendKey} {working ? '排队' : '发送'} · Shift+Enter 换行</span></div>}
         </form>
         </div>
+        </div>
+        </OpenProjectLink.Provider>
         </div>
         {terminalSession === identity && snapshot.sessionId && <TerminalPanel visible={terminalVisible} hide={() => setTerminalVisible(false)} session={snapshot.sessionId} close={() => setTerminalSession(null)} quote={value => {
           if (value.length + draft.length > 31998) { setError('选中输出过长，请缩短选区。'); return }
           navigate('sessions'); setDraft([draft, value].filter(Boolean).join('\n\n')); requestAnimationFrame(() => prompt.current?.focus())
         }} />}
-        <footer className="statusbar"><button disabled={!snapshot.sessionId} aria-pressed={terminalSession === identity && terminalVisible} onClick={toggleTerminal}><Icon name="terminal" size={13} />终端</button><span><i className={`connection-dot ${snapshot.phase}`} />{PHASE_LABELS[snapshot.phase]}</span><span><Icon name="shield" size={12} />{snapshot.permissionMode === 'default' ? '逐次审批' : '等待握手'}</span><button onClick={() => navigate('usage')}><Icon name="usage" size={13} />用量</button></footer>
+        <footer className="statusbar"><span role="status"><i className={`connection-dot ${snapshot.phase}`} />{awaiting ? attentionLabel : PHASE_LABELS[snapshot.phase]}</span>
+          {snapshot.permissionMode === 'default' && (supportsPlanning || planOnly
+            ? <button className="plan-toggle" disabled={locked} aria-pressed={planOnly} title="切换只读规划 Ctrl+Shift+L" onClick={togglePlan}>
+                <Icon name={planOnly ? 'review' : 'shield'} size={14} />{planOnly ? '只读规划' : '逐次审批'}<Icon name="chevron" size={13} /></button>
+            : <span title="文件写入与命令执行需授权"><Icon name="shield" size={13} />逐次审批</span>)}
+          {snapshot.sessionId && <button onClick={() => navigate('usage')}><Icon name="usage" size={14} />用量</button>}
+        </footer>
       </main>
     </div>
   )

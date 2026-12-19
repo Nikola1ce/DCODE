@@ -16,6 +16,15 @@ export const SETTINGS_SECTIONS = [
 export type SettingsSection = typeof SETTINGS_SECTIONS[number]['id']
 
 const SHORTCUTS = [['项目终端', 'Ctrl + `'], ['命令面板', 'Ctrl / ⌘ + K'], ['快速打开文件', 'Ctrl / ⌘ + P'], ['新建会话', 'Ctrl / ⌘ + N'],
+  ['切换模型', 'Alt + M'], ['调整推理强度', 'Ctrl / ⌘ + Shift + M'], ['聚焦输入框', 'Ctrl / ⌘ + L'],
+  ['查找当前会话或聚焦的文件', 'Ctrl / ⌘ + F'], ['文件内跳转到行', 'Ctrl / ⌘ + G'], ['下一处 / 上一处', 'F3 / Shift + F3'], ['搜索所有项目会话', 'Ctrl / ⌘ + Shift + F'],
+  ['恢复上条请求（草稿为空）', '↑'], ['切换分屏', 'Ctrl / ⌘ + Shift + B'], ['显示或隐藏预览', 'Ctrl / ⌘ + Alt + B'],
+  ['打开文件夹', 'Ctrl / ⌘ + O'], ['资源管理器', 'Ctrl / ⌘ + Shift + E'], ['打开设置', 'Ctrl / ⌘ + ,'], ['查看快捷键', 'Ctrl / ⌘ + /'],
+  ['跳转到第 1–9 条会话', 'Ctrl / ⌘ + 1–9'], ['切换会话', 'Ctrl + Tab / Ctrl + Shift + Tab'],
+  ['切换只读规划', 'Ctrl / ⌘ + Shift + L'],
+  ['聚焦审批、问题或计划卡片', 'Ctrl / ⌘ + Shift + A'], ['聚焦审批卡后允许一次 / 拒绝', 'Enter / Esc'],
+  ['问题卡选择答案', '1–4'], ['提交回答或计划反馈', 'Ctrl / ⌘ + Enter'],
+  ['引用项目文件', '@'], ['快捷命令', '/'], ['确认输入建议', 'Tab / Enter'],
   ['切换侧栏', 'Ctrl / ⌘ + B'], ['上一 / 下一会话', 'Alt + ↑ / ↓'], ['文件审阅', 'Ctrl / ⌘ + Shift + R'],
   ['关闭预览 / 停止回合', 'Esc'], ['输入框换行', 'Shift + Enter'], ['提交暂存的更改', 'Ctrl / ⌘ + Enter']]
 
@@ -44,7 +53,7 @@ export function SettingsPage({ section, preferences, update, locked, saved, clos
       </div>
       <div hidden={section !== 'system'} className="settings-section">
         <div className="settings-card"><h2>系统通知</h2>
-          {([['notifications', '启用系统通知', '工作台在后台时提醒你'], ['notifyPermission', '需要审批', '有操作等待你的授权'],
+          {([['notifications', '启用系统通知', '工作台在后台时提醒你'], ['notifyPermission', '需要你处理', '审批、问题或计划等待你的回复'],
             ['notifyComplete', '回合结束', '当前任务完成时提醒'], ['notifyError', '回合失败', '连接异常或任务中断时提醒']] as const).map(([key, label, description]) =>
             <label className="setting-row" key={key}><span><strong>{label}</strong><small>{description}</small></span><input className="switch-input" type="checkbox" aria-label={label}
               disabled={action.busy || (key !== 'notifications' && !preferences.notifications)} checked={preferences[key]} onChange={(event) => void action.run(() => update({ [key]: event.target.checked }))} /></label>)}

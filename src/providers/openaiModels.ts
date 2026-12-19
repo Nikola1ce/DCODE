@@ -5,15 +5,20 @@
 
 /**
  * 当前可用的 OpenAI 文本模型（按推荐优先级排序）。
- * 来源：https://developers.openai.com/api/docs/models/all （2026-10-23）。
+ * 来源：https://developers.openai.com/api/docs/models/all （2026-12-19）。
  */
 export const DEFAULT_OPENAI_MODEL = 'gpt-6-luna'
 
 export const OPENAI_CHAT_MODELS: readonly string[] = [
-  // —— 前沿 GPT-6 / GPT-5.6（developers.openai.com/api/docs/models，2026-09）——
+  // 官方当前推荐的四档模型。较早的型号仍可在下方选择。
+  'gpt-6.3-astra',
+  'gpt-6.2-sol',
+  'gpt-6.1-terra',
+  'gpt-6-luna',
+  'gpt-6.2-astra',
   'gpt-6-astra',
   'gpt-6.1-sol',
-  'gpt-6-luna',
+  'gpt-6-sol',
   'gpt-5.6-sol',
   'gpt-5.6',
   'gpt-5.6-terra',
@@ -27,21 +32,19 @@ export const OPENAI_CHAT_MODELS: readonly string[] = [
   // —— GPT-5 系列 ——
   'gpt-5.2',
   'gpt-5.2-pro',
-  'gpt-5',
-  'gpt-5-mini',
-  'gpt-5-nano',
-  'gpt-5-pro',
-  // —— o 系列推理 ——
-  'o3-pro',
-  'o3',
 ] as const
 
 /** 主要模型的简短说明。 */
 const OPENAI_MODEL_HINTS: Readonly<Record<string, string>> = {
-  'gpt-6-astra': '旗舰 · 最强推理与编码',
-  'gpt-6.1-sol': '最新 Sol · 复杂编码与专业任务',
+  'gpt-6.3-astra': '旗舰 · 复杂编码、设计与研究',
+  'gpt-6.2-sol': '日常编程与多步任务',
+  'gpt-6.1-terra': '快速响应 · 视觉理解与写作',
+  'gpt-6.2-astra': '复杂编程与文档编辑',
+  'gpt-6-astra': '复杂推理与编码',
+  'gpt-6.1-sol': '复杂编码与专业任务',
+  'gpt-6-sol': '编程与工具调用',
   'gpt-6-luna': '高性价比 · 低延迟 · 1.05M 上下文',
-  'gpt-5.6-sol': '旗舰 · 复杂专业工作',
+  'gpt-5.6-sol': '复杂专业工作',
   'gpt-5.6': 'GPT-5.6 别名（Sol）',
   'gpt-5.6-terra': 'GPT-5.6 · 智能与成本平衡',
   'gpt-5.6-luna': 'GPT-5.6 · 高性价比高并发',
@@ -56,12 +59,6 @@ const OPENAI_MODEL_HINTS: Readonly<Record<string, string>> = {
   'gpt-5.2-pro': '上一代 Pro',
   'gpt-5.1': '编码与 Agent · 可调推理',
   'gpt-5.1-mini': '5.1 轻量',
-  'gpt-5': 'GPT-5 旗舰',
-  'gpt-5-mini': 'GPT-5 轻量',
-  'gpt-5-nano': 'GPT-5 极速',
-  'gpt-5-pro': 'GPT-5 Pro',
-  'o3-pro': 'o 系列 Pro · 强推理',
-  o3: 'o 系列 · 强推理',
   'gpt-4.1': 'GPT-4.1 旗舰',
   'gpt-4.1-mini': 'GPT-4.1 轻量',
   'gpt-4o-mini': '多模态 · 经济默认',
@@ -78,7 +75,7 @@ export function openaiModelSupportsCustomTemperature(modelId: string): boolean {
   // o 系列推理模型。
   if (/^o\d/.test(id) || id.startsWith('o1') || id.startsWith('o3')) return false
   // GPT-5 及更新前沿系列（含 gpt-5.5、gpt-5.4-mini 等）。
-  if (/^gpt-5(\.|$|-)/.test(id) || /^gpt-6(\.|$|-)/.test(id)) return false
+  if (/^gpt-(?:[5-9]|\d{2,})(?:[.-]|$)/.test(id)) return false
   // Codex 专用模型。
   if (id.includes('codex')) return false
   return true
@@ -92,5 +89,14 @@ export function openaiModelSupportsCustomTemperature(modelId: string): boolean {
  */
 export function getOpenAIModelHint(modelId: string, defaultModelId: string): string | undefined {
   if (modelId === defaultModelId) return 'DCODE 默认 · 推荐'
-  return OPENAI_MODEL_HINTS[modelId]
+  const id = normalizeOpenAIModelId(modelId)
+  if (/^(?:gpt-5(?:-mini|-nano|-pro)?|o3(?:-pro)?)$/.test(id)) {
+    return '官方已下线 · 请手动切换至 GPT-6 系列'
+  }
+  return Object.hasOwn(OPENAI_MODEL_HINTS, id) ? OPENAI_MODEL_HINTS[id] : undefined
+}
+
+/** 仅用于查找元数据。发给 API 的快照 ID 保持不变。 */
+export function normalizeOpenAIModelId(model: string): string {
+  return model.trim().toLowerCase().replace(/-\d{4}-\d{2}-\d{2}$/, '')
 }

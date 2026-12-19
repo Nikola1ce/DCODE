@@ -18,18 +18,17 @@ import { resolveApiKey } from '../config.js'
 import {
   DEFAULT_REASONING_EFFORT,
   isValidThinkingBudget,
-  mapEffortToDeepSeek,
 } from '../constants.js'
 import type { DeepMessage, ToolCall } from '../core/types.js'
 import {
   getActiveProviderId,
   getProviderDefinition,
-  providerSupportsThinking,
   resolveProviderBaseURL,
 } from '../providers/registry.js'
 import { buildOpenAIClientAgentOptions } from '../providers/proxy.js'
 import { openaiModelSupportsCustomTemperature } from '../providers/openaiModels.js'
 import { streamResponses, usesResponsesApi } from '../providers/responses.js'
+import { effectiveEffort, getModelCapabilities, replayReasoningFor } from '../providers/modelCapabilities.js'
 import {
   applyStreamContentDelta,
 } from '../providers/streamDelta.js'
@@ -80,20 +79,21 @@ export function shouldRetryStreamError(
 /**
  * 将内部 DeepMessage 转换为 OpenAI 兼容 API 接受的消息体。
  * 关键点：
- *   - 无工具调用的 assistant 消息不回传 reasoning（API 会忽略）；
- *   - 含 tool_calls 的 assistant 必须回传 reasoning_content，否则多轮工具调用会 400；
+ *   - 按本次请求的模型及工具清单决定哪些历史消息需要回传 reasoning_content；
+ *   - 不把其它供应商的推理内容或 Responses 摘要发给当前服务；
  *   - tool 角色消息需带 tool_call_id。
  * @param messages 内部消息数组。
  * @returns 适配 API 的消息数组。
  */
-function toApiMessages(messages: DeepMessage[]): ChatCompletionMessageParam[] {
+function toApiMessages(messages: DeepMessage[], provider: ProviderId, model: string, hasTools: boolean): ChatCompletionMessageParam[] {
+  const replay = replayReasoningFor(provider, model, hasTools)
   return messages.map((m): ChatCompletionMessageParam => {
     if (m.role === 'assistant') {
       const msg: ChatCompletionMessageParam & { reasoning_content?: string } = {
         role: 'assistant',
         content: m.content || '',
       }
-      if (m.toolCalls && m.toolCalls.length > 0 && m.reasoning) {
+      if (replay(m)) {
         msg.reasoning_content = m.reasoning
       }
       if (m.toolCalls && m.toolCalls.length > 0) {
@@ -176,13 +176,12 @@ export class OpenAICompatibleClient implements LLMClient {
   async *streamChat(params: StreamChatParams): AsyncGenerator<StreamEvent> {
     const { messages, tools, model, temperature = 0.2, abortSignal } = params
     const traceContext = params.trace ?? {}
-    const apiMessages = toApiMessages(messages)
-    const supportsThinking = providerSupportsThinking(this.config)
-    const thinkingType =
-      params.thinking ?? (this.config.showThinking ? 'enabled' : 'disabled')
-    // 面向用户的四级强度（low/medium/high/max），兜底取默认值。
+    const caps = getModelCapabilities(this.providerId, model)
+    const thinkingEnabled = params.thinking ? params.thinking === 'enabled' : this.config.showThinking
     const reasoningEffort =
       params.reasoningEffort ?? this.config.reasoningEffort ?? DEFAULT_REASONING_EFFORT
+    const mappedEffort = effectiveEffort(caps, reasoningEffort, thinkingEnabled)
+    const thinkingType = mappedEffort === 'none' ? 'disabled' : 'enabled'
     // 思维链 token 预算：参数优先，其次配置；仅当为合法区间内整数时才会发送给 API。
     const thinkingBudget = params.thinkingBudget ?? this.config.thinkingBudget
 
@@ -198,6 +197,7 @@ export class OpenAICompatibleClient implements LLMClient {
           }
           return
         }
+        const apiMessages = toApiMessages(messages, this.providerId, model, tools.length > 0)
         const requestBody: Record<string, unknown> = {
           model,
           messages: apiMessages,
@@ -215,12 +215,11 @@ export class OpenAICompatibleClient implements LLMClient {
           requestBody.temperature = temperature
         }
 
-        // 仅 DeepSeek 等支持 thinking 的 Provider 发送扩展字段。
-        if (supportsThinking) {
+        if (caps.reasoning === 'deepseek') {
           const thinking: Record<string, unknown> = { type: thinkingType }
           if (thinkingType === 'enabled') {
-            // DeepSeek 接受 low / high / max：把四级强度归一化后再发送，避免非法值 400。
-            requestBody.reasoning_effort = mapEffortToDeepSeek(reasoningEffort)
+            requestBody.reasoning_effort = mappedEffort
+            delete requestBody.temperature
             // 思维链 token 预算：仅当为合法整数时随 thinking 一并发送（budget_tokens）。
             // DeepSeek 当前会忽略该字段，但保持透传以兼容支持预算上限的其它 thinking Provider。
             if (isValidThinkingBudget(thinkingBudget)) {
@@ -229,11 +228,12 @@ export class OpenAICompatibleClient implements LLMClient {
           }
           requestBody.thinking = thinking
         }
-        if (this.providerId === 'zhipu' && /^glm-5\.3-flash/i.test(model)) {
-          // 5.3 Flash 仅支持开启思考；隐藏思考展示不应使 API 请求失败。
-          requestBody.thinking = { type: 'enabled', clear_thinking: false }
-          requestBody.tool_stream = true
-          requestBody.reasoning_effort = reasoningEffort === 'medium' ? 'high' : reasoningEffort
+        if (caps.reasoning === 'glm-required' || caps.reasoning === 'glm-optional') {
+          // GLM-5.3/5.4 强制开启思考，展示开关不影响协议。5.2 可以关闭。
+          requestBody.thinking = thinkingType === 'enabled'
+            ? { type: 'enabled', clear_thinking: false } : { type: 'disabled' }
+          if (tools.length) requestBody.tool_stream = true
+          if (thinkingType === 'enabled') requestBody.reasoning_effort = mappedEffort
           requestBody.temperature = params.temperature ?? 1
         }
 
@@ -246,9 +246,9 @@ export class OpenAICompatibleClient implements LLMClient {
           providerId: this.providerId,
           messageCount: apiMessages.length,
           toolCount: tools.length,
-          thinkingType,
+          thinkingType: requestBody.thinking ? thinkingType : null,
           reasoningEffort,
-          mappedReasoningEffort: mapEffortToDeepSeek(reasoningEffort),
+          mappedReasoningEffort: requestBody.reasoning_effort ?? null,
           thinkingBudget: isValidThinkingBudget(thinkingBudget) ? thinkingBudget : null,
         }, traceContext)
 
@@ -391,6 +391,7 @@ export class OpenAICompatibleClient implements LLMClient {
           role: 'assistant',
           content: textBuf,
           reasoning: reasoningBuf || undefined,
+          reasoningProvider: reasoningBuf ? this.providerId : undefined,
           toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
           timestamp: Date.now(),
         }

@@ -23,7 +23,7 @@ function fixture() {
       shutdown: vi.fn(async () => { trace.push(`stop-${index}`) }),
       subscribe: vi.fn(() => vi.fn()),
       sendPrompt: vi.fn(() => ({ requestId: 'turn' })),
-      cancelTurn: vi.fn(async () => {}), respondPermission: vi.fn(),
+      cancelTurn: vi.fn(async () => {}), respondInteraction: vi.fn(), respondPermission: vi.fn(),
     }
     connections.push(connection)
     return connection

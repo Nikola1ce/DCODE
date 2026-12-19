@@ -41,7 +41,9 @@ import {
   type ProviderOption,
   type ServerMessage,
 } from './protocol.js'
-import { VERSION, isValidReasoningEffort } from '../constants.js'
+import { VERSION, REASONING_EFFORTS, isValidReasoningEffort } from '../constants.js'
+import { effectiveEffort, effortPatch, getModelCapabilities } from '../providers/modelCapabilities.js'
+import { getCompactThreshold, resolveContextWindow } from '../providers/contextWindow.js'
 import {
   buildProviderLoginPatch,
   buildProviderSwitchPatch,
@@ -146,12 +148,7 @@ export class IdeServer {
       this.send({
         type: 'ready', memorySources: this.agent.memorySources,
         protocolVersion: IDE_PROTOCOL_VERSION,
-        capabilities: {
-          reasoningEffort: true, historySnapshot: true, turnMetadata: true,
-          structuredPermissions: true, checkpointDiff: true, checkpointUndoById: true,
-          imageInput: this.supportsImage(), steer: true, hostTools: true, rewind: true, forkSession: true,
-        },
-        reasoningEffort: this.config.reasoningEffort,
+        ...this.modelStatus(),
         version: VERSION,
         model: this.agent.getModel(),
         provider: this.agent.getProviderId(),
@@ -195,7 +192,7 @@ export class IdeServer {
       }
       switch (msg.type) {
         case 'prompt':
-          await this.handlePrompt(msg.requestId, msg.text, msg.attachments, msg.image)
+          await this.handlePrompt(msg.requestId, msg.text, msg.attachments, msg.image, msg.planOnly)
           break
         case 'steer':
           if (msg.requestId === this.activeRequestId && !this.activeAbort?.signal.aborted && !this.steering
@@ -286,11 +283,21 @@ export class IdeServer {
     }
   }
 
-  private supportsImage(): boolean {
+  private modelStatus() {
     const provider = this.agent.getProviderId()
     const model = this.agent.getModel()
-    return (provider === 'openai' && /^(gpt-4o(?:-|$)|gpt-4\.1(?:-|$)|gpt-[56](?:[.-]|$))/i.test(model) && !/audio|tts|transcribe/i.test(model))
-      || (provider === 'zhipu' && /^glm-[\d.]+v(?:-|$)/i.test(model))
+    const caps = getModelCapabilities(provider, model)
+    const window = resolveContextWindow(provider, model, this.config.modelContextOverrides)
+    return {
+      capabilities: {
+        reasoningEffort: true, historySnapshot: true, turnMetadata: true, contextUsage: true, planOnly: true, taskProgress: true,
+        structuredPermissions: true, checkpointDiff: true, checkpointUndoById: true,
+        imageInput: caps.imageInput, steer: true, hostTools: true, rewind: true, forkSession: true,
+      },
+      contextUsage: { used: this.agent.getContextTokens(), window, threshold: getCompactThreshold(window) },
+      reasoningEffort: effectiveEffort(caps, this.config.reasoningEffort, this.config.showThinking)
+        ?? this.config.reasoningEffort,
+    }
   }
 
   /**
@@ -304,6 +311,7 @@ export class IdeServer {
     text: string,
     attachments?: ContextAttachment[],
     image?: string,
+    planOnly?: true,
   ): Promise<void> {
     // 串行约束：同一时刻只允许一轮，避免消息历史竞态与输出交织。
     if (this.activeRequestId) {
@@ -330,19 +338,26 @@ export class IdeServer {
       return
     }
 
-    if (image !== undefined && (!this.supportsImage() || typeof image !== 'string' || image.length > 720000 || !/^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(image))) {
+    if (image !== undefined && (!getModelCapabilities(this.agent.getProviderId(), this.agent.getModel()).imageInput || typeof image !== 'string' || image.length > 720000 || !/^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(image))) {
       this.send({ type: 'turn_error', requestId, message: '当前模型或图片格式不支持此次输入。' })
       return
     }
+    if (planOnly !== undefined && planOnly !== true) {
+      this.send({ type: 'turn_error', requestId, message: '只读规划参数无效，消息未执行。' })
+      return
+    }
+    const originalMode = this.agent.permissionMode
     this.activeRequestId = requestId
     const ac = new AbortController()
     this.activeAbort = ac
     // 累计本轮成本（来自每次 llm_done 的 costUsd）。
     let costUsd = 0
+    let costKnown = true
     let usage: { promptTokens?: number; completionTokens?: number; totalTokens?: number } | undefined
     let terminal: Extract<ServerMessage, { type: 'turn_done' | 'turn_error' }> | undefined
 
     try {
+      if (planOnly) this.agent.setPermissionMode('plan')
       await this.agent.runTurn(finalText, {
         abortSignal: ac.signal,
         image,
@@ -359,12 +374,13 @@ export class IdeServer {
           if (terminal) return
           this.activeRun = { runId: ev.runId, turnId: ev.turnId, timestamp: ev.timestamp }
           if (ev.type === 'run_end') {
-            terminal = { type: 'turn_done', requestId, reason: ev.reason, costUsd, usage, ...this.activeRun }
+            terminal = { type: 'turn_done', requestId, reason: ev.reason, costUsd, costKnown: costKnown && !!usage, usage, ...this.activeRun }
           } else if (ev.type === 'run_error') {
             terminal = { type: 'turn_error', requestId, message: ev.error, ...this.activeRun }
           } else {
             this.forwardRunEvent(requestId, ev, (c, u) => {
-              costUsd += c
+              if (c === undefined) costKnown = false
+              else costUsd += c
               if (u) usage = {
                 promptTokens: (usage?.promptTokens ?? 0) + (u.promptTokens ?? 0),
                 completionTokens: (usage?.completionTokens ?? 0) + (u.completionTokens ?? 0),
@@ -376,23 +392,25 @@ export class IdeServer {
       })
       if (!terminal) {
         terminal = ac.signal.aborted
-          ? { type: 'turn_done', requestId, reason: 'aborted', costUsd, usage }
+          ? { type: 'turn_done', requestId, reason: 'aborted', costUsd, costKnown: costKnown && !!usage, usage }
           : { type: 'turn_error', requestId, message: '代理运行结束，但未收到完成事件；本轮输出可能不完整。' }
       }
     } catch (e: any) {
       // Runner 可先发送 run_error 再抛同一异常，整个轮次只能有一个结束帧。
       terminal = ac.signal.aborted
-        ? { type: 'turn_done', requestId, reason: 'aborted', costUsd, usage }
+        ? { type: 'turn_done', requestId, reason: 'aborted', costUsd, costKnown: costKnown && !!usage, usage }
         : { type: 'turn_error', requestId, message: e?.message ?? String(e) }
     } finally {
       // 清理本轮状态；若有未回执的权限请求，按拒绝处理避免悬挂。
       this.failPendingPermissions()
+      if (planOnly) this.agent.setPermissionMode(originalMode)
       this.steering = undefined
       this.activeRequestId = null
       this.activeAbort = null
       // 先释放串行槽，再通知客户端结束，收到结束帧后立即发下一轮也不会误报忙碌。
       if (terminal) this.send({ ...this.activeRun, ...terminal })
       this.activeRun = {}
+      if (!this.closed) this.emitStatus()
     }
   }
 
@@ -406,7 +424,7 @@ export class IdeServer {
     requestId: string,
     ev: AgentRunEvent,
     onUsage: (
-      costUsd: number,
+      costUsd: number | undefined,
       usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number },
     ) => void,
   ): void {
@@ -418,10 +436,10 @@ export class IdeServer {
         send({ type: 'turn_started', requestId, runId: ev.runId, turnId: ev.turnId, timestamp: ev.timestamp, messageId: ev.messageId })
         break
       case 'assistant_message':
-        send({ type: 'assistant_done', requestId, messageId: ev.message.id, message: toHistoryMessage(ev.message) })
+        send({ type: 'assistant_done', requestId, messageId: ev.message.id, message: toHistoryMessage(ev.message, this.config.showThinking) })
         break
       case 'reasoning_delta':
-        send({ type: 'reasoning', requestId, delta: ev.delta })
+        if (this.config.showThinking !== false) send({ type: 'reasoning', requestId, delta: ev.delta })
         break
       case 'text_delta':
         send({ type: 'text', requestId, delta: ev.delta })
@@ -435,22 +453,31 @@ export class IdeServer {
       case 'tool_progress':
         send({ type: 'tool_progress', requestId, toolCallId: ev.id, text: ev.text })
         break
-      case 'tool_end':
+      case 'tool_end': {
+        const tasks = ev.name === 'todo_write' && !ev.result.isError ? this.agent.getTodos() : undefined
         send({
           type: 'tool_end', requestId, toolCallId: ev.id, name: ev.name,
           isError: !!ev.result.isError, summary: ev.result.uiSummary,
           detail: ev.result.llmContent, changedFiles: ev.result.changedFiles,
+          taskProgress: tasks && {
+            items: tasks.slice(0, 64).map(({ content, status }) => ({
+              content: typeof content === 'string' ? content.slice(0, 1024) : '', status,
+            })),
+            completed: tasks.filter(item => item.status === 'completed').length,
+            total: tasks.length,
+          },
         })
         break
+      }
       case 'llm_done':
         if (ev.usage) {
-          onUsage(ev.costUsd ?? 0, {
+          onUsage(ev.costUsd, {
             promptTokens: ev.usage.prompt_tokens,
             completionTokens: ev.usage.completion_tokens,
-            totalTokens: ev.usage.total_tokens,
+            totalTokens: ev.usage.total_tokens ?? (ev.usage.prompt_tokens ?? 0) + (ev.usage.completion_tokens ?? 0),
           })
         } else {
-          onUsage(ev.costUsd ?? 0)
+          onUsage(ev.costUsd)
         }
         break
       default:
@@ -780,17 +807,18 @@ export class IdeServer {
 
   private handleSetReasoningEffort(effort: string): void {
     if (typeof effort !== 'string' || !isValidReasoningEffort(effort)) {
-      this.send({ type: 'log', level: 'warn', message: '无效推理强度，可用值为 low / medium / high / max。' })
+      this.send({ type: 'log', level: 'warn', message: `无效推理强度，可用值为 ${REASONING_EFFORTS.join(' / ')}。` })
       return
     }
     if (this.activeRequestId) {
       this.send({ type: 'log', level: 'warn', message: '任务进行中，停止后再切换推理强度。' })
       return
     }
-    this.applyConfig({ reasoningEffort: effort })
+    const patch = effortPatch(getModelCapabilities(this.agent.getProviderId(), this.agent.getModel()), effort)
+    this.applyConfig(patch)
     // 测试/嵌入方的 applyConfig 也可只负责持久化；服务端状态始终同步。
-    this.config = { ...this.config, reasoningEffort: effort }
-    this.agent.applyConfigPatch({ reasoningEffort: effort })
+    this.config = { ...this.config, ...patch }
+    this.agent.applyConfigPatch(patch)
     this.emitStatus()
   }
 
@@ -798,7 +826,8 @@ export class IdeServer {
     if (!isRequestId(requestId)) throw new Error('无效 requestId。')
     this.send({
       type: 'history_snapshot', requestId, sessionId: this.agent.getSessionId(),
-      messages: this.agent.getMessages().filter((message) => message.role !== 'system').map(toHistoryMessage),
+      messages: this.agent.getMessages().filter((message) => message.role !== 'system')
+        .map(message => toHistoryMessage(message, this.config.showThinking)),
     })
   }
 
@@ -806,7 +835,7 @@ export class IdeServer {
   private emitStatus(): void {
     this.send({
       type: 'status', memorySources: this.agent.memorySources,
-      reasoningEffort: this.config.reasoningEffort,
+      ...this.modelStatus(),
       model: this.agent.getModel(),
       provider: this.agent.getProviderId(),
       permissionMode: this.toIdeMode(this.agent.permissionMode),
@@ -915,9 +944,9 @@ function isRequestId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256
 }
 
-function toHistoryMessage(message: DeepMessage): HistoryMessage {
+function toHistoryMessage(message: DeepMessage, showThinking = true): HistoryMessage {
   const { id, runId, turnId, role, content, toolCalls, toolCallId, toolName, reasoning, isError, timestamp, metadata } = message
-  return { id, runId, turnId, role, content, toolCalls, toolCallId, toolName, reasoning, isError, timestamp, metadata }
+  return { id, runId, turnId, role, content, toolCalls, toolCallId, toolName, reasoning: showThinking ? reasoning : undefined, isError, timestamp, metadata }
 }
 
 /**

@@ -117,7 +117,7 @@ describe('OpenAICompatibleClient thinking / reasoning_effort 请求体', () => {
     expect(body.reasoning_effort).toBeUndefined()
   })
 
-  it('非 thinking Provider（智谱）完全不发送 thinking 扩展字段', async () => {
+  it('智谱 glm-4-flash 不发送 thinking 扩展字段', async () => {
     const body = await runAndCaptureBody(
       deepseekConfig({ provider: 'zhipu', model: 'glm-4-flash', thinkingBudget: 16000 }),
     )

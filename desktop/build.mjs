@@ -1,13 +1,16 @@
 // 独立 esbuild 构建；renderer 安全边界检查，不启动 GUI，也不构建/改写根项目。
 // 制作人：Moriarty_Dox
 import * as esbuild from 'esbuild'
-import { copyFile, mkdir } from 'node:fs/promises'
+import { copyFile, mkdir, writeFile } from 'node:fs/promises'
+import { brandIcon } from './brand.mjs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = dirname(fileURLToPath(import.meta.url))
 const watch = process.argv.includes('--watch')
 await mkdir(join(root, 'dist/renderer'), { recursive: true })
+await mkdir(join(root, 'dist/electron'), { recursive: true })
+await writeFile(join(root, 'dist/electron/icon.png'), brandIcon(128))
 await copyFile(join(root, 'src/index.html'), join(root, 'dist/renderer/index.html'))
 
 const rendererBoundary = {

@@ -3,8 +3,9 @@
 import type { DesktopController } from '../desktopController.js'
 import type { DesktopEvent } from '../../shared/api.js'
 import { ProjectTerminal } from './terminal.js'
-import type { HistoryCursor, TerminalAction, DesktopPreferences, GitBranchInput, GitRemoteInput, ModelSettingsInput, SessionPresentation } from '../../shared/services.js'
+import type { HistoryTarget, TerminalAction, DesktopPreferences, GitBranchInput, GitRemoteInput, ModelSettingsInput, SessionPresentation } from '../../shared/services.js'
 import { ConfigurationService } from './configuration.js'
+import type { ModelSelection } from '../../shared/services.js'
 import { samePath } from '../workspaceAccess.js'
 import { WorkspaceService } from './workspace.js'
 import { WorktreeService } from './worktrees.js'
@@ -28,7 +29,7 @@ export class DesktopServices {
 
 
   constructor(private readonly controller: DesktopController, private readonly settings: SettingsService,
-    dialogs: { confirm(title: string, detail: string): Promise<boolean>; trash(path: string): Promise<void> },
+    private readonly dialogs: { confirm(title: string, detail: string): Promise<boolean>; trash(path: string): Promise<void>; reveal(path: string): void },
     private readonly publish: (event: DesktopEvent) => void,
     private readonly configuration = new ConfigurationService(),
     private readonly worktrees?: { directory: string; open(path: string): Promise<void>; withTree<T>(path: string, removing: boolean, operation: () => Promise<T>): Promise<T> }) {
@@ -52,24 +53,12 @@ export class DesktopServices {
     const result = await this.controller.configure(() => this.configuration.save(input))
     return { settings: result.value, connectionError: result.connectionError }
   }
+  async selectModel(input: ModelSelection) {
+    const result = await this.controller.configure(() => this.configuration.select(input))
+    return { settings: result.value, connectionError: result.connectionError }
+  }
   searchFiles(query: string) {
-    return this.controller.useWorkspace(async (grant) => {
-      const directories = ['']
-      const entries = []
-      let scanned = 0
-      let truncated = false
-      for (let index = 0; index < directories.length && scanned < 10_000; index++) {
-        const listing = await this.workspace.list(grant.cwd, directories[index])
-        truncated ||= listing.truncated
-        for (const entry of listing.entries) {
-          if (++scanned > 10_000) { truncated = true; break }
-          if (entry.kind === 'directory') directories.push(entry.path)
-          else if (entry.path.toLocaleLowerCase().includes(query.toLocaleLowerCase())) entries.push(entry)
-          if (entries.length === 200) return { entries, truncated: true }
-        }
-      }
-      return { entries, truncated: truncated || scanned >= 10_000 }
-    })
+    return this.controller.useWorkspace(grant => this.workspace.search(grant.cwd, query))
   }
   listRecentWorkspaces() { return this.settings.recentWorkspaces() }
   async openRecentWorkspace(id: string) {
@@ -78,6 +67,13 @@ export class DesktopServices {
     return this.controller.chooseWorkspace(recent.path)
   }
   readFile(path: string) { return this.controller.useWorkspace((grant) => this.workspace.read(grant.cwd, path)) }
+  revealFile(path: string) {
+    // 路径只在主进程解析，定位文件不调用系统关联程序。
+    return this.controller.useWorkspace(async grant => {
+      const target = await this.workspace.fileTarget(grant.cwd, path)
+      this.dialogs.reveal(target)
+    })
+  }
   terminal(action: TerminalAction) {
     if (action.type !== 'open') return this.shell.action(action)
     return this.controller.useWorkspace(grant => {
@@ -158,7 +154,7 @@ export class DesktopServices {
   gitHistory() { return this.controller.useWorkspace((grant) => this.git.history(grant.cwd)) }
   gitCommitDiff(hash: string) { return this.controller.useWorkspace((grant) => this.git.commitDiff(grant.cwd, hash)) }
   forkSession(id: string, target: string) { return this.controller.useWorkspace(grant => this.sessions.fork(grant.cwd, id, target), true) }
-  getSessionHistory(id: string, target?: string | HistoryCursor, query?: string) { return this.controller.useWorkspace(grant => this.sessions.history(grant.cwd, id, target, query)) }
+  getSessionHistory(id: string, target?: HistoryTarget, query?: string) { return this.controller.useWorkspace(grant => this.sessions.history(grant.cwd, id, target, query)) }
   openSession(id: string | null) { return this.controller.openSession(id, (cwd, session) => this.sessions.snapshot(cwd, session)) }
   listSessions(archived: boolean, query?: string) { return this.controller.useWorkspace(grant => this.sessions.list(grant.cwd, archived, query)) }
   updateSession(id: string, patch: SessionPresentation) { return this.controller.useWorkspace((grant) => this.sessions.update(grant.cwd, id, patch)) }
@@ -187,6 +183,7 @@ export class DesktopServices {
 
   watchWorkspace(enabled: boolean): Promise<void> {
     return this.controller.useWorkspace(async (grant) => {
+      if (enabled && this.watchedCwd && samePath(this.watchedCwd, grant.cwd)) return
       this.stopWatch()
       if (!enabled) return
       this.watchedCwd = grant.cwd

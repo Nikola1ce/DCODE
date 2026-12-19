@@ -1,5 +1,6 @@
 // 复用内核会话快照，展示字段单独保存，删除使用原生确认与回收站。
 // 制作人：Moriarty_Dox
+import { promptTitle } from '../../shared/prompt.js'
 import { lstat, opendir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { getConfigDir } from '../../../src/config.js'
@@ -10,10 +11,31 @@ import { DesktopFault } from '../errors.js'
 import { sessionId } from './validation.js'
 import { presentationPatch, SettingsService } from './settings.js'
 import { sessionToolCalls } from '../../../src/core/sessionHistory.js'
-import type { HistoryCursor, HistoryMessage, SessionHistory, SessionListing, SessionPresentation } from '../../shared/services.js'
+import type { HistoryCursor, HistoryMessage, HistoryTarget, SessionHistory, SessionListing, SessionPresentation } from '../../shared/services.js'
+
+function findMatches(rows: HistoryMessage[], query: string) {
+  const hits: { row: number; offset: number }[] = []
+  if (!query.trim()) return { query, hits, capped: false }
+  // 对原文按字面值查找，避免转小写后部分 Unicode 字符长度变化导致定位偏移。
+  const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu')
+  for (let first = 0; first < rows.length;) {
+    let end = first + 1
+    while (end < rows.length && rows[end].id === rows[first].id) end++
+    const text = end === first + 1 ? rows[first].text : rows.slice(first, end).map(row => row.text).join('')
+    let row = first
+    for (const match of text.matchAll(pattern)) {
+      if (hits.length === 2000) return { query, hits, capped: true }
+      const offset = match.index!
+      while (row + 1 < end && rows[row + 1].offset <= offset) row++
+      hits.push({ row, offset })
+    }
+    first = end
+  }
+  return { query, hits, capped: false }
+}
 
 export class SessionService {
-  private cachedHistory?: { path: string; mtime: number; size: number; cwd: string; rows: HistoryMessage[] }
+  private cachedHistory?: { path: string; mtime: number; size: number; cwd: string; rows: HistoryMessage[]; search?: ReturnType<typeof findMatches> }
 
   constructor(private readonly settings: SettingsService, private readonly dialogs: {
     confirm(title: string, detail: string): Promise<boolean>
@@ -62,7 +84,7 @@ export class SessionService {
         const { mtime } = await this.file(id)
         const presentation = presentationPatch(presentations[id] ?? {})
         if (Boolean(presentation.archived) !== archived) continue
-        const title = presentation.title ?? snapshot.messages.find(message => message.role === 'user' && message.content)?.content.slice(0, 80) ?? '新会话'
+        const title = presentation.title ?? promptTitle(snapshot.messages.find(message => message.role === 'user' && message.content)?.content ?? '')
         const needle = query.trim().toLocaleLowerCase()
         const match = needle && snapshot.messages.findLast(message =>
           (message.role === 'user' || message.role === 'assistant') && message.content?.toLocaleLowerCase().includes(needle))
@@ -128,13 +150,28 @@ export class SessionService {
     return rows
   }
 
-  async history(cwd: string, id: string, target?: string | HistoryCursor, query = ''): Promise<SessionHistory> {
+  async history(cwd: string, id: string, target?: HistoryTarget, query = ''): Promise<SessionHistory> {
     const rows = await this.historyRows(cwd, id)
     let start = rows.length
     let end = rows.length
     let forward = false
     let hitOffset = -1
-    if (typeof target === 'string') {
+    let highlightId = typeof target === 'string' ? target : undefined
+    let match: SessionHistory['match']
+    if (typeof target === 'number') {
+      const cached = this.cachedHistory?.rows === rows ? this.cachedHistory : undefined
+      const search = cached?.search?.query === query ? cached.search : findMatches(rows, query)
+      if (cached) cached.search = search
+      const count = search.hits.length
+      const index = Math.max(0, Math.min(target, count - 1))
+      match = { index, count, capped: search.capped }
+      if (!count) return { messages: [], truncated: false, match }
+      const hit = search.hits[index]
+      start = end = hit.row
+      hitOffset = hit.offset
+      highlightId = rows[start].id
+      forward = true
+    } else if (typeof target === 'string') {
       const first = rows.findIndex(row => row.id === target && row.role !== 'tool')
       if (first < 0) throw new DesktopFault('CONFLICT', '目标消息已变化，请重新搜索。')
       let last = first + 1
@@ -160,12 +197,12 @@ export class SessionService {
     }
     const cursor = (row: HistoryMessage, direction: HistoryCursor['direction']): HistoryCursor => ({ id: row.id, offset: row.offset, direction })
     const messages = rows.slice(start, end).map(row => {
-      if (row.id !== target || hitOffset < 0 || !query) return row
+      if (row.id !== highlightId || hitOffset < 0 || !query) return row
       const left = Math.max(0, hitOffset - row.offset)
       const right = Math.min(row.text.length, hitOffset + query.length - row.offset)
       return right > left ? { ...row, highlight: [left, right] as [number, number] } : row
     })
-    return { messages, truncated: start > 0 || end < rows.length,
+    return { messages, truncated: start > 0 || end < rows.length, ...(match ? { match } : {}),
       ...(start > 0 && { before: cursor(rows[start - 1], 'before') }),
       ...(end < rows.length && { after: cursor(rows[end], 'after') }) }
   }

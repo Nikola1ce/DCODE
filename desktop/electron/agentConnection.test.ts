@@ -79,6 +79,106 @@ beforeEach(() => vi.useFakeTimers())
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers() })
 
 describe('AgentConnection', () => {
+  it('仅在内核声明能力时注册只读交互工具，回答绑定本次请求并拒绝重放', async () => {
+    const f = fixture()
+    const child = await f.launch({ capabilities: { hostTools: true } })
+    const registration = child.messages.find(message => message.type === 'register_host_tools')
+    expect(registration?.tools).toMatchObject([
+      { name: 'ask_user', readOnly: true, requiresPermission: false },
+      { name: 'submit_plan', readOnly: true, requiresPermission: false },
+    ])
+    const { requestId } = f.connection.sendPrompt('任务')
+    const call = { type: 'host_tool_call', requestId, hostCallId: 'host-1', toolCallId: 'tool-1', name: 'ask_user',
+      input: { question: '环境', options: ['开发', '生产'], recommended: 1 } }
+    child.send({ ...call, requestId: 'stale' })
+    expect(f.connection.getSnapshot().interaction).toBeUndefined()
+    child.send(call)
+    expect(f.connection.getSnapshot().interaction).toMatchObject({ kind: 'question', multiple: false, recommended: 1 })
+    expect(() => f.connection.respondInteraction('stale', { kind: 'skip' })).toThrow()
+    expect(() => f.connection.respondInteraction('host-1', { kind: 'accept' })).toThrow()
+    expect(() => f.connection.respondInteraction('host-1', { kind: 'answer', indices: [0, 1], text: '' })).toThrow()
+    expect(() => f.connection.respondInteraction('host-1', { kind: 'answer', indices: [2], text: '' })).toThrow()
+    f.connection.respondInteraction('host-1', { kind: 'answer', indices: [0], text: '本地' })
+    expect(child.messages.at(-1)).toMatchObject({ type: 'host_tool_result', hostCallId: 'host-1', result: { llmContent: '用户的回答：\n开发\n本地' } })
+    expect(f.connection.getSnapshot().interaction).toBeUndefined()
+    expect(() => f.connection.respondInteraction('host-1', { kind: 'skip' })).toThrow()
+    expect(f.events.filter(event => event.type === 'interaction_answered')).toHaveLength(1)
+    const legacy = await fixture().launch({ protocolVersion: 4, capabilities: { hostTools: true } })
+    expect(legacy.messages.some(message => message.type === 'register_host_tools')).toBe(false)
+  })
+
+  it('非法宿主输入返回工具错误，撤销、正常结束、取消回合都清掉未回答卡片', async () => {
+    const f = fixture()
+    const child = await f.launch({ capabilities: { hostTools: true } })
+    const { requestId } = f.connection.sendPrompt('任务')
+    const call = { type: 'host_tool_call', requestId, hostCallId: 'host-1', toolCallId: 'tool-1', name: 'submit_plan',
+      input: { title: '迁移', markdown: '第一步' } }
+    child.send({ ...call, name: 'unsupported' })
+    expect(child.messages.at(-1)).toMatchObject({ type: 'host_tool_result', result: { isError: true } })
+    child.send(call)
+    child.send({ type: 'host_tool_cancel', hostCallId: 'stale' })
+    expect(f.connection.getSnapshot().interaction?.kind).toBe('plan')
+    child.send({ type: 'host_tool_cancel', hostCallId: 'host-1' })
+    expect(f.connection.getSnapshot().interaction).toBeUndefined()
+    child.send({ ...call, hostCallId: 'host-2' })
+    f.connection.respondInteraction('host-2', { kind: 'revise', text: '保留旧入口' })
+    expect(child.messages.at(-1)).toMatchObject({ type: 'host_tool_result', result: { llmContent: expect.stringContaining('保留旧入口') } })
+    child.send({ ...call, hostCallId: 'host-3' })
+    child.send({ type: 'turn_done', requestId, reason: 'final', costUsd: 0 })
+    expect(f.connection.getSnapshot().interaction).toBeUndefined()
+    const next = f.connection.sendPrompt('任务二')
+    child.send({ ...call, requestId: next.requestId, hostCallId: 'host-4' })
+    const wait = f.connection.cancelTurn()
+    expect(f.connection.getSnapshot().interaction).toBeUndefined()
+    expect(() => f.connection.respondInteraction('host-4', { kind: 'accept' })).toThrow()
+    child.send({ type: 'turn_done', requestId: next.requestId, reason: 'aborted', costUsd: 0 })
+    await wait
+  })
+
+  it('规划请求需要显式能力，排队继承只读限制，下一次普通发送恢复默认', async () => {
+    const f = fixture()
+    const child = await f.launch()
+    expect(() => f.connection.sendPrompt('只读', undefined, undefined, true)).toThrow(/不支持只读规划/)
+    expect(child.messages.some(msg => msg.type === 'prompt')).toBe(false)
+    child.send(status({ capabilities: { planOnly: true } }))
+    const { requestId } = f.connection.sendPrompt('只读', undefined, undefined, true)
+    f.connection.sendPrompt('下一份计划', { requestId, mode: 'queue' })
+    child.send({ type: 'turn_done', requestId, reason: 'final', costUsd: 0 })
+    const next = f.connection.getSnapshot().activeRequestId
+    expect(child.messages.filter(msg => msg.type === 'prompt').map(msg => msg.planOnly)).toEqual([true, true])
+    child.send({ type: 'turn_done', requestId: next, reason: 'aborted', costUsd: 0 })
+    f.connection.sendPrompt('执行')
+    expect(child.messages.at(-1)).not.toHaveProperty('planOnly')
+  })
+
+  it('握手与状态读取实际模型信息，旧内核换模型未声明图片能力时关闭附图', async () => {
+    const f = fixture()
+    const contextUsage = { used: 3500, window: 1050000, threshold: 890000 }
+    const child = await f.launch({ reasoningEffort: 'xhigh', contextUsage, capabilities: { imageInput: true, steer: true } })
+    expect(f.connection.getSnapshot()).toMatchObject({ reasoningEffort: 'xhigh', contextUsage })
+    child.send(status({ model: 'different' }))
+    expect(f.connection.getSnapshot().capabilities).toEqual(['steer'])
+    expect(f.connection.getSnapshot().contextUsage).toBeUndefined()
+    expect(() => f.connection.sendPrompt('附图', undefined, 'data:image/jpeg;base64,/9j/')).toThrow(/图像/)
+    child.send(status({ model: 'new', capabilities: { imageInput: true }, reasoningEffort: 'none', contextUsage }))
+    expect(f.connection.getSnapshot()).toMatchObject({ model: 'new', capabilities: ['imageInput'], reasoningEffort: 'none', contextUsage })
+  })
+
+  it('工具路径和回合总量仅投影允许的字段，过滤绝对路径、上级目录及工具详情', async () => {
+    const f = fixture()
+    const child = await f.launch()
+    const { requestId } = f.connection.sendPrompt('任务')
+    child.send({ type: 'tool_end', requestId, toolCallId: 'a', name: 'write_file', isError: false, detail: 'hidden-detail', changedFiles: [
+      { path: 'src/main.ts', operation: 'create', checkpointId: 'test-1', added: 5, removed: 0, secret: 'private' },
+      { path: 'C:\\private', operation: 'create' }, { path: '/private', operation: 'edit' }, { path: '../private', operation: 'edit' },
+    ] })
+    child.send({ type: 'turn_done', requestId, reason: 'final', costKnown: false, costUsd: 0, usage: { promptTokens: 32, completionTokens: 7, totalTokens: 39, extra: 'private' } })
+    const events = f.events.filter(event => event.type === 'stream')
+    expect(events[0]).toMatchObject({ message: { changedFiles: [{ path: 'src/main.ts', checkpointId: 'test-1', added: 5 }] } })
+    expect(events[1]).toMatchObject({ message: { costKnown: false, usage: { totalTokens: 39 } } })
+    expect(JSON.stringify(events)).not.toMatch(/private|hidden-detail/)
+  })
+
   it('排队仅在所属回合正常完成后发出一次，迟到的旧回执不会重发', async () => {
     const f = fixture()
     const child = await f.launch()

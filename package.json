@@ -25,6 +25,8 @@
     "desktop:build": "npm --prefix desktop run build",
     "desktop:test": "npm --prefix desktop test",
     "desktop:start": "npm --prefix desktop run start",
+    "desktop:check": "npm run build && npm run desktop:build && npm --prefix desktop run test:workbench",
+    "desktop:pack": "npm run build && npm run desktop:build && node desktop/pack-win.mjs",
     "start": "node dist/cli.js",
     "prepublishOnly": "node build.mjs"
   },
